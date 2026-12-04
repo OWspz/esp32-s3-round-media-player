@@ -103,5 +103,3 @@ docs/                     說明文件用的圖片
 | [Arduino-ESP32](https://github.com/espressif/arduino-esp32) 2.0.17 / ESP-IDF 4.4 | LGPL 2.1 / Apache 2.0 | 編譯時由 PlatformIO 下載 |
 
 `燒錄包/` 裡的 `.bin` 是用上面這些元件編譯出來的。
-
-本專案與 Waveshare 沒有關係，只是剛好用了這塊板子。
