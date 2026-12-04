@@ -1,0 +1,96 @@
+--- src/AnimatedGIF.cpp
++++ src/AnimatedGIF.cpp
+@@ -115,6 +115,13 @@
+     _gif.pFrameBuffer = (uint8_t*)pFrameBuf;
+ }
+ //
++// patched: separate Turbo LZW dictionary (pSymbols + pLengths = 24576 bytes)
++//
++void AnimatedGIF::setTurboDict(void *pDict)
++{
++    _gif.pTurboDict = (uint8_t *)pDict;
++}
++//
+ // Set the Turbo buffer pointer
+ //
+ void AnimatedGIF::setTurboBuf(void *pBuf)
+--- src/AnimatedGIF.h
++++ src/AnimatedGIF.h
+@@ -67,7 +67,7 @@
+ #ifdef __LINUX__
+ #define MAX_WIDTH 2048
+ #else
+-#define MAX_WIDTH 480
++#define MAX_WIDTH 2048   // patched: original=480, increased for wide GIFs (AI-generated etc.)
+ #endif // __LINUX__
+ #define LZW_BUF_SIZE (6*MAX_CHUNK_SIZE)
+ #define LZW_HIGHWATER (4*MAX_CHUNK_SIZE)
+@@ -212,6 +212,7 @@
+     uint8_t ucGIFPixels[(PIXEL_LAST*2)];
+     uint8_t ucLineBuf[MAX_WIDTH+15]; // current line
+     uint8_t *pLineBufAligned;
++    uint8_t *pTurboDict; // patched: optional separate LZW dictionary (24K, put in internal SRAM)
+ } GIFIMAGE;
+ 
+ #ifdef __cplusplus
+@@ -240,6 +241,9 @@
+     int allocTurboBuf(GIF_ALLOC_CALLBACK *pfnAlloc);
+     int allocFrameBuf(GIF_ALLOC_CALLBACK *pfnAlloc);
+     void setTurboBuf(void *pTurboBuffer);
++    void setTurboDict(void *pDict); // patched: 4096*4 + 4096*2 bytes
++#define ANIMATEDGIF_TURBO_DICT_PATCH 1
++#define ANIMATEDGIF_TURBO_RAW_PATCH 1  // patched: Turbo mode calls GIFDraw with RAW 8-bit lines
+     void setFrameBuf(void *pFrameBuffer);
+     int setDrawType(int iType);
+     int freeFrameBuf(GIF_FREE_CALLBACK *pfnFree);
+--- src/gif.inl
++++ src/gif.inl
+@@ -1261,7 +1261,8 @@
+     eoi = cc + 1;
+     iUncompressedLen = (pImage->iWidth * pImage->iHeight);
+     buf = (uint8_t *)pImage->pTurboBuffer;
+-    pSymbols = (uint32_t *)&buf[iUncompressedLen+256]; // we need 32-bits (really 23) for the offsets
++    pSymbols = pImage->pTurboDict ? (uint32_t *)pImage->pTurboDict // patched: dictionary in fast RAM
++                                  : (uint32_t *)&buf[iUncompressedLen+256]; // we need 32-bits (really 23) for the offsets
+     pLengths = (uint16_t *)&pSymbols[4096]; // but only 16-bits for the length of any single string
+     iOffset = 0; // output data offset
+     p = pImage->ucLZW; // un-chunked LZW data
+@@ -1359,6 +1360,38 @@
+             gd.pPixels = &buf[pImage->iCanvasHeight * pImage->iCanvasWidth]; // point to the line we just converted
+             (*pImage->pfnDraw)(&gd); // callback to handle this line
+         }
++    } else if (pImage->ucDrawType == GIF_DRAW_RAW && pImage->pfnDraw) { // patched: RAW lines in Turbo mode
++        GIFDRAW gd;
++        gd.iX = pImage->iX;
++        gd.iY = pImage->iY;
++        gd.iWidth = pImage->iWidth;
++        gd.iHeight = pImage->iHeight;
++        gd.pPalette = (pImage->bUseLocalPalette) ? pImage->pLocalPalette : pImage->pPalette;
++        gd.pPalette24 = (uint8_t *)gd.pPalette;
++        gd.ucIsGlobalPalette = pImage->bUseLocalPalette==1?0:1;
++        gd.pUser = pImage->pUser;
++        gd.ucPaletteType = pImage->ucPaletteType;
++        pImage->ucDisposalMethod = gd.ucDisposalMethod = (pImage->ucGIFBits & 0x1c)>>2;
++        gd.ucTransparent = pImage->ucTransparent;
++        gd.ucHasTransparency = pImage->ucGIFBits & 1;
++        gd.ucBackground = pImage->ucBackground;
++        gd.iCanvasWidth = pImage->iCanvasWidth;
++        for (int y=0; y<pImage->iHeight; y++) {
++            gd.y = y;
++            gd.pPixels = &buf[(y * pImage->iWidth)]; // 8-bit palette indices
++            if (pImage->ucMap & 0x40) { // interlaced?
++               int height = pImage->iHeight-1;
++               if (gd.y > height / 2)
++                  gd.y = gd.y * 2 - (height | 1);
++               else if (gd.y > height / 4)
++                  gd.y = gd.y * 4 - ((height & ~1) | 2);
++               else if (gd.y > height / 8)
++                  gd.y = gd.y * 8 - ((height & ~3) | 4);
++               else
++                  gd.y = gd.y * 8;
++            }
++            (*pImage->pfnDraw)(&gd);
++        }
+     }
+     return iErr;
+ } /* DecodeLZWTurbo() */

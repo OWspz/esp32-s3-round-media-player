@@ -1,0 +1,24 @@
+# ── 編譯產物、快取 ─────────────────────────────────────────────
+.pio/
+__pycache__/
+*.pyc
+compile_commands.json
+# 韌體版本時間：編譯前由 extra_stamp.py 自動產生
+ESP32_S3_MediaPlayer/src/build_stamp.h
+
+# ── 只在本機用的東西 ───────────────────────────────────────────
+# 改分割表之前的 flash 備份
+ESP32_S3_MediaPlayer/備份/
+# 從廠商文件抄下來的規格筆記（請看 README 裡的官方文件連結）
+文檔.txt
+# 用自己的影片畫面做的預覽圖（可以用工具重新產生）
+影片轉GIF/全景對照圖.png
+ESP32_S3_MediaPlayer/tools/mode_overlay_preview.png
+
+# ── 影片與轉檔輸出：不要放進版本控制 ───────────────────────────
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.gif

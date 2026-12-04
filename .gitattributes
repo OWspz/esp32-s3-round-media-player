@@ -1,0 +1,6 @@
+# 批次檔必須維持 Windows 換行（CRLF），不要讓 git 轉換
+*.bat -text
+# 燒錄包裡的說明檔是給記事本看的，也維持原樣
+ESP32_S3_MediaPlayer/燒錄包/*.txt -text
+*.bin binary
+*.png binary
