@@ -20,6 +20,7 @@
 struct TouchSample {
     bool    down;      // 有手指按著
     int16_t x, y;      // 面板實體座標
+    uint8_t gest, fingers;   // 晶片回報的手勢碼、手指數（除錯用）
 };
 
 static bool    g_touch_ok      = false;   // I2C 已初始化（可以開始讀）
@@ -70,7 +71,7 @@ static bool touch_begin() {
 // 讀一次觸控狀態；讀取失敗（晶片睡著）回傳 false 且 s.down = false
 //   暫存器 0x01 起連續 6 個：手勢、手指數、X 高位、X 低位、Y 高位、Y 低位
 static bool touch_read(TouchSample &s) {
-    s.down = false; s.x = s.y = 0;
+    s.down = false; s.x = s.y = 0; s.gest = s.fingers = 0;
     if (!g_touch_ok) return false;
     Wire1.beginTransmission(TP_I2C_ADDR);
     Wire1.write(0x01);
@@ -83,6 +84,7 @@ static bool touch_read(TouchSample &s) {
     const int rx = ((b[2] & 0x0F) << 8) | b[3];
     const int ry = ((b[4] & 0x0F) << 8) | b[5];
     s.down = b[1] > 0;
+    s.gest = b[0]; s.fingers = b[1];
     s.x = (int16_t)(rx * SCREEN_WIDTH  / TOUCH_RAW_X_MAX);
     s.y = (int16_t)(ry * SCREEN_HEIGHT / TOUCH_RAW_Y_MAX);
     if (s.x >= SCREEN_WIDTH)  s.x = SCREEN_WIDTH  - 1;

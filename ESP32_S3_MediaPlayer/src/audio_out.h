@@ -29,7 +29,8 @@ struct AudioOut {
     AudioRing *ring = nullptr;
     int        channels = 1;
     uint32_t   rate = 32000;
-    volatile bool go = false;           // 播放端顯示第一幀時才開始出聲
+    volatile bool go = false;           // 播放端顯示第一幀時才開始出聲；暫停 / 跳轉時設回 false
+    volatile bool idle = false;         // true = 已經停在「等 go」的地方，沒在動 ring（跳轉時播放端要等這個）
     volatile bool stop = false;
     volatile uint64_t frames_played = 0;   // 已送進 I2S 的媒體幀數
     SemaphoreHandle_t done = nullptr;
@@ -41,7 +42,8 @@ static void audio_out_task(void *arg) {
     static int16_t st[AUDIO_DMA_LEN * 2];   // 立體聲輸出緩衝
 
     while (!a->stop) {
-        if (!a->go) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }
+        a->idle = false;                    // 先標記「在動」再看 go，播放端看到 idle 才一定是真的停了
+        if (!a->go) { a->idle = true; vTaskDelay(pdMS_TO_TICKS(2)); continue; }
         AudioRing *rg = a->ring;
         uint32_t avail_frames = rg->used() / a->channels;
         if (avail_frames == 0) { vTaskDelay(pdMS_TO_TICKS(2)); continue; }   // 等資料（DMA 自動補 0）
@@ -119,8 +121,9 @@ static void audio_out_stop(AudioOut *a) {
 }
 
 // 喇叭目前正在播的媒體時間（扣掉 DMA 緩衝中尚未播出的部分）
+//   跳轉時丟掉的聲音（ring.skipped）也算「播過」，這樣時鐘和 ring 裡的位置一直對得上
 static int64_t audio_clock_us(const AudioOut *a) {
-    int64_t f = (int64_t)a->frames_played - (int64_t)(AUDIO_DMA_COUNT - 1) * AUDIO_DMA_LEN;
+    int64_t f = (int64_t)(a->frames_played + a->ring->skipped) - (int64_t)(AUDIO_DMA_COUNT - 1) * AUDIO_DMA_LEN;
     if (f < 0) f = 0;
     return f * 1000000LL / a->rate;
 }

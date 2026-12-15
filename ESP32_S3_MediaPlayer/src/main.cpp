@@ -17,6 +17,8 @@
 #include "avi_stream.h"
 #include "audio_out.h"
 #include "mode_overlay.h"
+#include "ctl_overlay.h"          // 播放控制圖示與時間數字（tools/make_ctl_overlay.py 產生）
+#include "list_font.h"            // 播放清單顯示檔名用的點陣字型（內建在韌體裡）
 #include "touch_input.h"
 #include "sd_update.h"
 #include <AnimatedGIF.h>
@@ -78,6 +80,10 @@ static volatile float g_lock_angle  = 0.0f;    // 固定方向時使用的角度
 // 膠囊範圍內：影片調暗到 1/4，再依濃度疊上白色（像素是螢幕用的位元組順序）
 static inline uint16_t ovl_blend(uint16_t be, uint8_t v) {
     uint16_t p = (uint16_t)((be >> 8) | (be << 8));
+    if (!(v & 15)) {                 // 只調暗（底色）：三個顏色各右移 2 位一次做完（遮掉跨到隔壁顏色的位元）
+        p = (uint16_t)((p >> 2) & 0x39E7);
+        return (uint16_t)((p >> 8) | (p << 8));
+    }
     uint32_t r = (p >> 11) >> 2, g = ((p >> 5) & 63) >> 2, b = (p & 31) >> 2;
     const uint32_t a = (v & 15) * 17;          // 0..255（a/15 ≈ a*17/256，用乘法代替除法）
     if (a) {
@@ -89,19 +95,31 @@ static inline uint16_t ovl_blend(uint16_t be, uint8_t v) {
     return (uint16_t)((p >> 8) | (p << 8));
 }
 
-// 把提示疊到已經旋轉好的一段畫面上 — 只處理落在 [y0, y0+h) 的列
-//   chunk 指向螢幕第 y0 列；cs / sn 與 rotate_rows 用的是同一組（同樣的反向映射）
-static void draw_mode_overlay_rows(uint16_t *chunk, int y0, int h,
-                                   float cs, float sn, int mode) {
+// 只疊白色（不調暗）：a = 白色濃度 0–15；像素是螢幕用的位元組順序
+static inline uint16_t ovl_white(uint16_t be, uint8_t a15) {
+    uint16_t p = (uint16_t)((be >> 8) | (be << 8));
+    uint32_t r = p >> 11, g = (p >> 5) & 63, b = p & 31;
+    const uint32_t a = a15 * 17;
+    r += ((31 - r) * a + 128) >> 8;
+    g += ((63 - g) * a + 128) >> 8;
+    b += ((31 - b) * a + 128) >> 8;
+    p = (uint16_t)((r << 11) | (g << 5) | b);
+    return (uint16_t)((p >> 8) | (p << 8));
+}
+
+// 把「轉正後畫面」上的一塊矩形 [X0,X0+OW)×[Y0,Y0+OH) 疊到已經旋轉好的一段螢幕列上
+//   只處理落在 [y0, y0+h) 的列；chunk 指向螢幕第 y0 列；cs / sn 與 rotate_rows 用的是同一組。
+//   pix(ux, uy, d)：(ux, uy) = 矩形內的座標，d = 要修改的螢幕像素
+template <typename F>
+static inline void draw_rot_rect(uint16_t *chunk, int y0, int h, float cs, float sn,
+                                 int X0, int Y0, int OW, int OH, F pix) {
     const int   W  = SCREEN_WIDTH, H = SCREEN_HEIGHT;
     const float cx = W * 0.5f, cy = H * 0.5f;
-    const uint8_t *map = k_mode_ovl[mode];
 
-    // 膠囊中心（轉正後的畫面座標，相對螢幕中心）→ 轉到螢幕實體座標，取外接範圍
-    const float ox = MODE_OVL_X0 + MODE_OVL_W * 0.5f - cx;
-    const float oy = MODE_OVL_Y0 + MODE_OVL_H * 0.5f - cy;
+    // 矩形中心（相對螢幕中心）→ 轉到螢幕實體座標，取外接範圍
+    const float ox = X0 + OW * 0.5f - cx, oy = Y0 + OH * 0.5f - cy;
     const float px = cs * ox + sn * oy, py = -sn * ox + cs * oy;
-    const int rad = (int)sqrtf(MODE_OVL_W * MODE_OVL_W * 0.25f + MODE_OVL_H * MODE_OVL_H * 0.25f) + 2;
+    const int rad = (int)sqrtf(OW * OW * 0.25f + OH * OH * 0.25f) + 2;
     int ya = (int)(cy + py) - rad, yb = (int)(cy + py) + rad + 1;
     int xa = (int)(cx + px) - rad, xb = (int)(cx + px) + rad + 1;
     if (ya < y0) ya = y0;
@@ -114,17 +132,15 @@ static void draw_mode_overlay_rows(uint16_t *chunk, int y0, int h,
     const int32_t snf = (int32_t)lroundf(sn * 65536.0f);
     for (int y = ya; y < yb; y++) {
         // 這一列上，來源座標是 x 的一次函數：sx = sx0 + cs*x，sy = sy0 + sn*x。
-        // 先解出「落在膠囊矩形內」的 x 區間，只處理那一段（外接方形有 3/4 是不相干的像素）
+        // 先解出「落在矩形內」的 x 區間，只處理那一段（外接方形有大半是不相干的像素）
         const float dy  = (float)y - cy;
         const float sx0 = -cs * cx - sn * dy + cx + 0.5f;
         const float sy0 = -sn * cx + cs * dy + cy + 0.5f;
         float lo = (float)xa, hi = (float)xb;
-        const float lim[2][3] = {
-            { sx0, cs, (float)MODE_OVL_X0 }, { sy0, sn, (float)MODE_OVL_Y0 } };
-        const float len[2] = { (float)MODE_OVL_W, (float)MODE_OVL_H };
         bool empty = false;
         for (int k = 0; k < 2; k++) {
-            const float s0 = lim[k][0], c = lim[k][1], a0 = lim[k][2], a1 = a0 + len[k];
+            const float s0 = k ? sy0 : sx0, c = k ? sn : cs;
+            const float a0 = k ? (float)Y0 : (float)X0, a1 = a0 + (k ? (float)OH : (float)OW);
             if (fabsf(c) < 1e-4f) {
                 if (s0 < a0 || s0 >= a1) empty = true;
             } else {
@@ -141,16 +157,28 @@ static void draw_mode_overlay_rows(uint16_t *chunk, int y0, int h,
         int32_t syf = (int32_t)lroundf((sn * dx + cs * dy + cy + 0.5f) * 65536.0f);
         uint16_t *d = chunk + (uint32_t)(y - y0) * W + x0r;
         for (int n = x1r - x0r; n > 0; n--, d++) {
-            const uint32_t ux = (uint32_t)((sxf >> 16) - MODE_OVL_X0);
-            const uint32_t uy = (uint32_t)((syf >> 16) - MODE_OVL_Y0);
-            if (ux < (uint32_t)MODE_OVL_W && uy < (uint32_t)MODE_OVL_H) {
-                const uint8_t v = map[uy * MODE_OVL_W + ux];
-                if (v & 0x80) *d = ovl_blend(*d, v);
-            }
+            const uint32_t ux = (uint32_t)((sxf >> 16) - X0);
+            const uint32_t uy = (uint32_t)((syf >> 16) - Y0);
+            if (ux < (uint32_t)OW && uy < (uint32_t)OH) pix(ux, uy, *d);
             sxf += csf;
             syf += snf;
         }
     }
+}
+
+// 底色範圍（bit7）內調暗，再疊上白色（低 4 位）— 提示膠囊、控制圖示、時間都用這種點陣
+static void draw_ovl_map(uint16_t *chunk, int y0, int h, float cs, float sn,
+                         const uint8_t *map, int X0, int Y0, int OW, int OH) {
+    draw_rot_rect(chunk, y0, h, cs, sn, X0, Y0, OW, OH,
+                  [map, OW](uint32_t ux, uint32_t uy, uint16_t &d) {
+                      const uint8_t v = map[uy * OW + ux];
+                      if (v & 0x80) d = ovl_blend(d, v);
+                  });
+}
+
+static void draw_mode_overlay_rows(uint16_t *chunk, int y0, int h,
+                                   float cs, float sn, int mode) {
+    draw_ovl_map(chunk, y0, h, cs, sn, k_mode_ovl[mode], MODE_OVL_X0, MODE_OVL_Y0, MODE_OVL_W, MODE_OVL_H);
 }
 
 // =============================================================================
@@ -162,103 +190,83 @@ static void draw_mode_overlay_rows(uint16_t *chunk, int y0, int h,
 //   ・只有起點落在右側靠邊的弧形區域才算，畫面中間不受影響。
 //   ・放開手指時把音量存進 NVS，重開機後還在。
 // =============================================================================
-#define VOL_ARC_DEG     110.0f    // 音量條涵蓋的角度（右側正中上下各 55 度）；滑過這麼多 = 0 → 100
-#define VOL_ARC_R0      150       // 音量條的內 / 外半徑（畫面座標，中心在 180,180）
+//   亮度：左側圓弧，做法相同（往上滑變亮）。
+//   進度：下方圓弧（只有影片），左右滑動拖曳，放開才跳過去。
+#define VOL_ARC_DEG     80.0f     // 音量 / 亮度條涵蓋的角度（左右正中上下各 40 度，和下方進度條之間各留 10 度）；滑過這麼多 = 0 → 100
+#define PROG_ARC_DEG    80.0f     // 進度條涵蓋的角度（正下方左右各 40 度）
+#define VOL_ARC_R0      150       // 圓弧條的內 / 外半徑（畫面座標，中心在 180,180）
 #define VOL_ARC_R1      165
-#define VOL_TOUCH_R_MIN 105.0f    // 觸碰起點離中心至少這麼遠才算
-#define VOL_TOUCH_DEG   70.0f     // 觸碰起點要在右側正中的上下這麼多度以內
-#define VOL_SHOW_MS     1500      // 放開後音量條還顯示多久
+#define VOL_TOUCH_R_MIN 105.0f    // 觸碰起點離中心至少這麼遠才算圓弧手勢；更裡面 = 點一下的區域
+#define VOL_SHOW_MS     1500      // 放開後音量 / 亮度條還顯示多久
+// 觸碰起點的角度（0 = 畫面正右方，往上為正）決定是哪一種手勢：
+//   右 -45～70 度 = 音量；左 110～180、-180～-135 度 = 亮度；下 -135～-45 度 = 進度；正上方不使用
+//   （分界在圓弧之間空隙的正中間）
+#define ZONE_VOL_LO    -45.0f
+#define ZONE_VOL_HI     70.0f
+#define ZONE_BRI_LO    110.0f
+#define ZONE_BRI_HI   -135.0f
 
 static volatile uint32_t g_vol_show_until = 0;
 static volatile float    g_view_cs = 1.0f, g_view_sn = 0.0f;   // 目前畫面用的旋轉（flush_rotated 每幀更新）
 static volatile uint32_t g_touch_downs = 0;                    // 診斷：偵測到幾次觸碰
 static TaskHandle_t      g_touch_task_hdl = nullptr;           // 診斷：看觸控工作的堆疊餘量
 
-// 音量條對照表（畫面座標裡的一塊矩形）：0 = 不在弧上；1–255 = 沿圓弧由下到上的位置
-static uint8_t *g_vol_map = nullptr;
-static int      g_vol_x0 = 0, g_vol_y0 = 0, g_vol_w = 0, g_vol_h = 0;
+// 圓弧條對照表（畫面座標裡的一塊矩形）：0 = 不在弧上；1–255 = 沿著圓弧的位置
+struct ArcMap { uint8_t *map = nullptr; int x0 = 0, y0 = 0, w = 0, h = 0; };
+static ArcMap g_vol_arc, g_bri_arc, g_prog_arc;
 
-static void vol_map_init() {
-    const float half = VOL_ARC_DEG * 0.5f * (float)M_PI / 180.0f;
+//   center_deg = 圓弧中心的角度，half_deg = 往兩邊各多少度；
+//   dir = +1：角度增加的方向（逆時針）數值變大；-1：反過來
+static void arc_map_init(ArcMap &a, float center_deg, float half_deg, int dir) {
     const float cx = SCREEN_WIDTH * 0.5f, cy = SCREEN_HEIGHT * 0.5f;
-    g_vol_x0 = (int)(cx + VOL_ARC_R0 * cosf(half)) - 2;
-    g_vol_w  = (int)(cx + VOL_ARC_R1) + 2 - g_vol_x0;
-    if (g_vol_x0 + g_vol_w > SCREEN_WIDTH) g_vol_w = SCREEN_WIDTH - g_vol_x0;
-    g_vol_y0 = (int)(cy - VOL_ARC_R1 * sinf(half)) - 2;
-    g_vol_h  = (int)(2 * VOL_ARC_R1 * sinf(half)) + 5;
-    g_vol_map = (uint8_t *)ps_malloc((size_t)g_vol_w * g_vol_h);
-    if (!g_vol_map) return;
-    for (int y = 0; y < g_vol_h; y++) {
-        for (int x = 0; x < g_vol_w; x++) {
-            const float dx = g_vol_x0 + x + 0.5f - cx, dy = g_vol_y0 + y + 0.5f - cy;
-            const float r  = sqrtf(dx * dx + dy * dy);
-            const float th = atan2f(-dy, dx);                    // 0 = 正右方，往上為正
-            uint8_t v = 0;
-            if (r >= VOL_ARC_R0 && r <= VOL_ARC_R1 && fabsf(th) <= half)
-                v = (uint8_t)(1 + (int)((th + half) / (2 * half) * 254.0f));
-            g_vol_map[y * g_vol_w + x] = v;
-        }
-    }
-}
-
-// 把音量條疊到已經旋轉好的一段畫面上（做法與 draw_mode_overlay_rows 相同）
-//   填滿的部分 = 白色；還沒到的部分 = 把影片調暗（看得出軌道）
-static void draw_volume_rows(uint16_t *chunk, int y0, int h, float cs, float sn, int vol) {
-    if (!g_vol_map) return;
-    const int   W  = SCREEN_WIDTH, H = SCREEN_HEIGHT;
-    const int   OW = g_vol_w, OH = g_vol_h, X0 = g_vol_x0, Y0 = g_vol_y0;
-    const float cx = W * 0.5f, cy = H * 0.5f;
-    const int   thr = vol <= 0 ? 0 : 1 + vol * 254 / 100;
-
-    const float ox = X0 + OW * 0.5f - cx, oy = Y0 + OH * 0.5f - cy;
-    const float px = cs * ox + sn * oy, py = -sn * ox + cs * oy;
-    const int rad = (int)sqrtf(OW * OW * 0.25f + OH * OH * 0.25f) + 2;
-    int ya = (int)(cy + py) - rad, yb = (int)(cy + py) + rad + 1;
-    int xa = (int)(cx + px) - rad, xb = (int)(cx + px) + rad + 1;
-    if (ya < y0) ya = y0;
-    if (yb > y0 + h) yb = y0 + h;
-    if (xa < 0) xa = 0;
-    if (xb > W) xb = W;
-    if (ya >= yb || xa >= xb) return;
-
-    const int32_t csf = (int32_t)lroundf(cs * 65536.0f);
-    const int32_t snf = (int32_t)lroundf(sn * 65536.0f);
-    for (int y = ya; y < yb; y++) {
-        const float dy  = (float)y - cy;
-        const float sx0 = -cs * cx - sn * dy + cx + 0.5f;
-        const float sy0 = -sn * cx + cs * dy + cy + 0.5f;
-        float lo = (float)xa, hi = (float)xb;
-        bool empty = false;
+    const float d2r = (float)M_PI / 180.0f;
+    float xa = SCREEN_WIDTH, ya = SCREEN_HEIGHT, xb = 0, yb = 0;
+    for (float t = -half_deg; t <= half_deg + 0.01f; t += 1.0f) {
         for (int k = 0; k < 2; k++) {
-            const float s0 = k ? sy0 : sx0, c = k ? sn : cs;
-            const float a0 = k ? (float)Y0 : (float)X0, a1 = a0 + (k ? (float)OH : (float)OW);
-            if (fabsf(c) < 1e-4f) {
-                if (s0 < a0 || s0 >= a1) empty = true;
-            } else {
-                float t0 = (a0 - s0) / c, t1 = (a1 - s0) / c;
-                if (t0 > t1) { float t = t0; t0 = t1; t1 = t; }
-                if (t0 - 1 > lo) lo = t0 - 1;
-                if (t1 + 1 < hi) hi = t1 + 1;
-            }
+            const float r = k ? VOL_ARC_R1 : VOL_ARC_R0, ang = (center_deg + t) * d2r;
+            const float x = cx + r * cosf(ang), y = cy - r * sinf(ang);
+            if (x < xa) xa = x;
+            if (x > xb) xb = x;
+            if (y < ya) ya = y;
+            if (y > yb) yb = y;
         }
-        if (empty || hi <= lo) continue;
-        const int x0r = (int)lo, x1r = (int)hi + 1 > xb ? xb : (int)hi + 1;
-        const float dx = (float)x0r - cx;
-        int32_t sxf = (int32_t)lroundf((cs * dx - sn * dy + cx + 0.5f) * 65536.0f);
-        int32_t syf = (int32_t)lroundf((sn * dx + cs * dy + cy + 0.5f) * 65536.0f);
-        uint16_t *d = chunk + (uint32_t)(y - y0) * W + x0r;
-        for (int n = x1r - x0r; n > 0; n--, d++) {
-            const uint32_t ux = (uint32_t)((sxf >> 16) - X0);
-            const uint32_t uy = (uint32_t)((syf >> 16) - Y0);
-            if (ux < (uint32_t)OW && uy < (uint32_t)OH) {
-                const uint8_t v = g_vol_map[uy * OW + ux];
-                if (v) *d = (v <= thr) ? (uint16_t)0xFFFF : ovl_blend(*d, 0x80);
-            }
-            sxf += csf;
-            syf += snf;
+    }
+    a.x0 = (int)xa - 2; a.y0 = (int)ya - 2;
+    if (a.x0 < 0) a.x0 = 0;
+    if (a.y0 < 0) a.y0 = 0;
+    a.w = (int)xb + 3 - a.x0; a.h = (int)yb + 3 - a.y0;
+    if (a.x0 + a.w > SCREEN_WIDTH) a.w = SCREEN_WIDTH - a.x0;
+    if (a.y0 + a.h > SCREEN_HEIGHT) a.h = SCREEN_HEIGHT - a.y0;
+    a.map = (uint8_t *)ps_malloc((size_t)a.w * a.h);
+    if (!a.map) return;
+    for (int y = 0; y < a.h; y++) {
+        for (int x = 0; x < a.w; x++) {
+            const float dx = a.x0 + x + 0.5f - cx, dy = a.y0 + y + 0.5f - cy;
+            const float r  = sqrtf(dx * dx + dy * dy);
+            float d = atan2f(-dy, dx) / d2r - center_deg;          // 和圓弧中心差幾度
+            while (d > 180) d -= 360;
+            while (d < -180) d += 360;
+            uint8_t v = 0;
+            if (r >= VOL_ARC_R0 && r <= VOL_ARC_R1 && fabsf(d) <= half_deg)
+                v = (uint8_t)(1 + (int)((d * dir + half_deg) / (2 * half_deg) * 254.0f));
+            a.map[y * a.w + x] = v;
         }
     }
 }
+
+// 把圓弧條疊到已經旋轉好的一段畫面上：填滿的部分（位置 ≤ thr）= 白色；其餘 = 把影片調暗（看得出軌道）
+static void draw_arc_rows(uint16_t *chunk, int y0, int h, float cs, float sn, const ArcMap &a, int thr) {
+    if (!a.map) return;
+    const uint8_t *map = a.map;
+    const int OW = a.w;
+    draw_rot_rect(chunk, y0, h, cs, sn, a.x0, a.y0, a.w, a.h,
+                  [map, OW, thr](uint32_t ux, uint32_t uy, uint16_t &d) {
+                      const uint8_t v = map[uy * OW + ux];
+                      if (v) d = ((int)v <= thr) ? (uint16_t)0xFFFF : ovl_blend(d, 0x80);
+                  });
+}
+static inline int arc_thr_pct(int pct)       { return pct <= 0 ? 0 : 1 + pct * 254 / 100; }
+static inline int arc_thr_permille(int pm)   { return pm <= 0 ? 0 : 1 + pm * 254 / 1000; }
 
 static void volume_set(int v) {
     if (v < 0) v = 0;
@@ -272,15 +280,224 @@ static void volume_save() {
     if (p.begin("player", false)) { p.putInt("vol", g_volume_pct); p.end(); }
 }
 
-// 觸控工作：每 15ms 讀一次，處理右側圓弧的音量手勢
+// =============================================================================
+// 亮度：背光 PWM，5–100%（太暗會以為當機，所以最低 5%）；存在 NVS
+// =============================================================================
+#define BRI_MIN_PCT 5
+static volatile int      g_bright_pct = 78;      // 預設約等於舊版固定的 200/255
+static volatile uint32_t g_bri_show_until = 0;
+
+static void bright_apply() { backlight_set((uint8_t)(g_bright_pct * 255 / 100)); }
+
+static void bright_set(int v) {
+    if (v < BRI_MIN_PCT) v = BRI_MIN_PCT;
+    if (v > 100) v = 100;
+    g_bright_pct = v;
+    bright_apply();
+    g_bri_show_until = millis() + VOL_SHOW_MS;
+}
+
+static void bright_save() {
+    Preferences p;
+    if (p.begin("player", false)) { p.putInt("bright", g_bright_pct); p.end(); }
+}
+
+static void bright_load() {
+    Preferences p;
+    if (p.begin("player", true)) { g_bright_pct = p.getInt("bright", 78); p.end(); }
+    if (g_bright_pct < BRI_MIN_PCT || g_bright_pct > 100) g_bright_pct = 78;
+    bright_apply();
+}
+
+// =============================================================================
+// 播放控制（觸控 / 序列埠送指令，播放迴圈取走執行）
+//   點畫面中間 = 暫停 / 繼續；點左邊 / 右邊 = 倒退 / 快轉 10 秒（GIF：上一個 / 下一個）
+//   沿下方圓弧左右滑 = 拖曳進度（放開才跳）
+//   控制介面：圓形按鈕圖示、下方進度條、時間（目前 / 全長），都跟著畫面轉正
+// =============================================================================
+#define CTL_SHOW_MS   3000        // 操作後進度條與時間顯示多久（暫停中一直顯示）
+#define ICON_SHOW_MS  700         // 倒退 / 快轉圖示顯示多久
+#define SKIP_SEC      10          // 點左右一次跳幾秒
+#define SCRUB_PREVIEW_MS 80       // 拖曳進度條時，最快每隔多久跳一次預覽畫面
+#define TAP_MAX_MS    400         // 按下到放開在這個時間內、移動不超過 TAP_MAX_MOVE 才算「點一下」
+#define TAP_MAX_MOVE  25.0f
+#define TAP_SIDE_X    40.0f       // 點的位置離中心左右超過這麼多 = 點左邊 / 右邊
+
+static volatile int32_t  g_touch_tap  = 0;        // 觸控：1 = 點左邊、2 = 點中間、3 = 點右邊
+static volatile int32_t  g_cmd_pause  = 0;        // 序列埠：切換暫停
+static volatile int32_t  g_cmd_skip   = 0;        // 序列埠：往後 / 往前幾次（每次 SKIP_SEC 秒）
+static volatile int32_t  g_cmd_seek_ms = -1;      // 跳到這個時間（毫秒）；-1 = 沒有
+static volatile bool     g_paused     = false;
+static volatile bool     g_go_prev    = false;    // 播放迴圈結束時要回到上一個檔案
+static volatile uint32_t g_pos_ms = 0, g_dur_ms = 0;   // 目前影片的位置 / 全長；全長 0 = 沒有進度條（GIF）
+static volatile bool     g_seekable   = false;
+static volatile bool     g_scrubbing  = false;    // 正在沿下方圓弧拖曳
+static volatile uint32_t g_scrub_ms   = 0;        // 拖曳中預覽的位置
+static volatile uint32_t g_ctl_show_until = 0;
+static volatile int32_t  g_icon = -1, g_icon_x = 180;
+static volatile uint32_t g_icon_until = 0;
+
+// ── 播放清單：長按畫面中間開啟；上下滑捲動，放開時對齊到最近的一行；──────────
+//   正中間那一行（有底色條、字最亮）= 選中的檔案，點畫面任何地方就播它（螢幕小，不用對準）。
+//   退出：短按 BOOT 鍵、再長按一次中間，或 10 秒沒操作自動關閉。
+//   畫面：中間一個深色圓，檔名一行一行置中排列（越靠上下邊緣可用寬度越窄，太長就截斷），
+//   正在播的檔案前面有「▶」。開啟時一開始捲到正在播的那一行。
+#define LONG_PRESS_MS  600        // 按住不動這麼久 = 長按
+#define LIST_R         148        // 清單圓的半徑（外面一圈留給音量 / 亮度 / 進度的滑動手勢）
+#define LIST_D         (LIST_R * 2)
+#define LIST_ROW_H     36         // 每行高度
+#define LIST_TEXT_R    136        // 文字不超出這個半徑
+#define LIST_TOUCH_R   140.0f     // 清單開著時，離中心這麼近的觸碰都算清單的操作
+#define LIST_IDLE_MS   10000
+#define LIST_DRAG_MIN  10.0f      // 手指移動超過這麼多才開始捲動（避免點一下時抖動）
+
+static volatile bool    g_list_open      = false;
+static volatile int32_t g_list_toggle    = 0;     // 觸控：長按中間
+static volatile int32_t g_list_scroll_px = 0;     // 觸控：累積的上下拖曳量（畫面像素，往下為正）
+static volatile int32_t g_list_tap       = 0;     // 觸控：點了清單（= 選正中間那一行）
+static volatile int32_t g_list_release   = 0;     // 觸控：拖曳後放開（對齊到最近的一行）
+static volatile int32_t g_jump_to        = -1;    // 播放迴圈結束時要跳到第幾個檔案
+static int  g_play_idx = 0;                       // 目前播放第幾個檔案（loop 設定）
+static volatile uint32_t g_list_renders = 0, g_list_render_us = 0, g_list_draw_us = 0, g_list_draws = 0;   // 診斷
+static uint8_t *g_list_map = nullptr;             // 清單點陣（PSRAM，LIST_D × LIST_D，每像素 1 byte），內容變了才重畫
+static uint8_t *g_list_map4 = nullptr;            // 同一份壓成每像素 4 bits，放內部 SRAM，送畫面工作每幀讀這份
+//   （8-bit 那份放 PSRAM 每幀疊一次要 30 多 ms：和影片解碼搶 PSRAM；內部 SRAM 快很多。
+//     清單開著時才配置，關掉後在 fill_overlay_req 釋放，不佔 GIF 解碼要用的內部 SRAM）
+//   4-bit 值：0 = 圓外；1–15 = 圓內，白色濃度 (n-1)×15/14
+//   疊上畫面分兩步（逐點旋轉換算很慢，8 萬多個像素每幀要 30 多 ms）：
+//     ① 深色圓底：圓心就在螢幕中心，轉到哪都一樣 → 直接按螢幕座標一段一段調暗，不用換算
+//     ② 文字和底色條：只在記下來的幾個矩形（每行文字的範圍）裡逐點換算
+struct ListRect { int16_t x0, y0, w, h; };
+#define LIST_MAX_RECTS 24
+static ListRect g_list_rects[LIST_MAX_RECTS];
+static int      g_list_nrects = 0;
+static void list_render();
+static bool list_poll();
+static void list_set_open(bool open);
+
+struct PlayerCmd { bool pause = false; int skip = 0; int32_t seek_ms = -1; };
+
+// 取走累積的控制指令（觸控工作的優先度較高，用原子交換避免漏掉）
+static PlayerCmd take_player_cmd() {
+    PlayerCmd c;
+    const int32_t tap = __atomic_exchange_n(&g_touch_tap, 0, __ATOMIC_SEQ_CST);
+    if (tap == 2) c.pause = true;
+    else if (tap == 1) c.skip = -1;
+    else if (tap == 3) c.skip = 1;
+    if (__atomic_exchange_n(&g_cmd_pause, 0, __ATOMIC_SEQ_CST)) c.pause = !c.pause;
+    c.skip += __atomic_exchange_n(&g_cmd_skip, 0, __ATOMIC_SEQ_CST);
+    c.seek_ms = __atomic_exchange_n(&g_cmd_seek_ms, -1, __ATOMIC_SEQ_CST);
+    return c;
+}
+
+static void show_icon(int icon, int x) {
+    g_icon = icon; g_icon_x = x;
+    g_icon_until = millis() + ICON_SHOW_MS;
+}
+
+// 「1:23 / 4:56」（一小時以上：「1:02:03 / 2:22:03」）
+static int fmt_time(char *o, size_t n, uint32_t ms, bool hours) {
+    const uint32_t t = ms / 1000;
+    return hours ? snprintf(o, n, "%u:%02u:%02u", (unsigned)(t / 3600), (unsigned)(t / 60 % 60), (unsigned)(t % 60))
+                 : snprintf(o, n, "%u:%02u", (unsigned)(t / 60), (unsigned)(t % 60));
+}
+
+// 時間膠囊：PSRAM 一塊 TIME_OVL_W × TIME_OVL_H 的點陣，文字變了才重畫
+static uint8_t *g_time_map = nullptr;
+static char     g_time_text[32] = "";
+
+static void time_map_render(const char *txt) {
+    if (!g_time_map && !(g_time_map = (uint8_t *)ps_malloc(TIME_OVL_W * TIME_OVL_H))) return;
+    const float r = TIME_OVL_H * 0.5f;
+    for (int y = 0; y < TIME_OVL_H; y++) {             // 膠囊底色
+        for (int x = 0; x < TIME_OVL_W; x++) {
+            float dx = r - x - 0.5f;
+            if (x + 0.5f - (TIME_OVL_W - r) > dx) dx = x + 0.5f - (TIME_OVL_W - r);
+            if (dx < 0) dx = 0;
+            const float dy = y + 0.5f - r;
+            g_time_map[y * TIME_OVL_W + x] = (dx * dx + dy * dy <= r * r) ? 0x80 : 0;
+        }
+    }
+    int w = 0;
+    for (const char *c = txt; *c; c++) {
+        const char *f = strchr(k_time_chars, *c);
+        if (f) w += k_time_glyph_adv[f - k_time_chars];
+    }
+    int gx = (TIME_OVL_W - w) / 2;
+    const int gy = (TIME_OVL_H - TIME_GLYPH_H) / 2;
+    for (const char *c = txt; *c; c++) {
+        const char *f = strchr(k_time_chars, *c);
+        if (!f) continue;
+        const int gi = f - k_time_chars;
+        for (int y = 0; y < TIME_GLYPH_H; y++) {
+            const int ty = gy + y;
+            if (ty < 0 || ty >= TIME_OVL_H) continue;
+            for (int x = 0; x < TIME_GLYPH_W; x++) {
+                const int tx = gx + x;
+                if (tx < 0 || tx >= TIME_OVL_W) continue;
+                const uint8_t v = k_time_glyph[gi][y * TIME_GLYPH_W + x];
+                uint8_t &d = g_time_map[ty * TIME_OVL_W + tx];
+                if (v && (d & 0x80) && v > (d & 15)) d = 0x80 | v;
+            }
+        }
+        gx += k_time_glyph_adv[gi];
+    }
+}
+
+// 觸控工作：每 15ms 讀一次
+//   起點在外圈（離中心 ≥ VOL_TOUCH_R_MIN）：依角度分成音量（右）、亮度（左）、進度（下）三種滑動手勢，
+//     都是「相對調整」：跟著滑過的角度增減，手指剛碰到時不會跳到那個位置，拿板子時碰到邊緣也不會亂變。
+//   起點在內圈：放開時若時間短、沒什麼移動 = 點一下（左 / 中 / 右）
+//   一次只動一個條：按下時就決定是哪一條，放開前不會換；滑過別的條的範圍也不影響它。
+//   觸控晶片偶爾會漏報一兩次「沒按著」，所以要連續放開 RELEASE_SAMPLES 次才算真的放開，
+//   否則中途掉一下再按回來，會被當成新的一次按下而換成別的條。
+enum { TZ_NONE = 0, TZ_VOL, TZ_BRI, TZ_PROG, TZ_TAP, TZ_LIST };
+#define RELEASE_SAMPLES 6                      // × 15ms ≈ 90ms
+//   觸控晶片偶爾會在沒人碰的時候亂報按下（只出現一兩筆、位置還會跳）。
+//   新的一次按下要連續 CONFIRM_SAMPLES 筆、位置都在 CONFIRM_MOVE 以內才算數；真的手指點一下都比這久。
+#define CONFIRM_SAMPLES 3                      // × 15ms ≈ 45ms
+#define CONFIRM_MOVE    30
+static volatile uint32_t g_touch_ghosts = 0;   // 濾掉的疑似雜訊次數
+static volatile int g_drag_zone = TZ_NONE;     // 正在拖的條（畫面上只顯示這一條）
+static volatile bool g_touch_dump = false;     // 序列埠 'T'：逐筆印出觸控原始資料
 static void touch_task(void *) {
-    bool  was_down = false, active = false;
-    float last_th = 0, vol_f = 0;
-    int   start_vol = 0;
+    bool  was_down = false, lp_fired = false, dragging = false;
+    int   zone = TZ_NONE, up_count = 0;
+    float last_th = 0, val_f = 0, x_start = 0, y_start = 0, max_move = 0, last_y = 0;
+    int   start_val = 0;
+    uint32_t t_down = 0, t_up = 0, cand_t = 0;
+    int   cand_n = 0, cand_x = 0, cand_y = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(15));
         TouchSample t;
-        touch_read(t);
+        const bool rd_ok = touch_read(t);
+        static bool dump_prev = false;
+        if (g_touch_dump && (t.down || dump_prev))
+            Serial.printf("[原始] %lu ok=%d 手指=%d 手勢=0x%02X (%d,%d)\n", (unsigned long)millis(), rd_ok, t.fingers, t.gest, t.x, t.y);
+        dump_prev = t.down;
+        if (!was_down) {                                // 還沒按著：先確認是不是真的手指
+            if (!t.down) {
+                if (cand_n) {
+                    g_touch_ghosts++;
+                    Serial.printf("[觸控] 忽略疑似雜訊（只出現 %d 筆，面板 (%d,%d)）\n", cand_n, cand_x, cand_y);
+                }
+                cand_n = 0;
+                continue;
+            }
+            if (cand_n && (abs(t.x - cand_x) > CONFIRM_MOVE || abs(t.y - cand_y) > CONFIRM_MOVE)) {
+                g_touch_ghosts++;                       // 位置亂跳：重新從這一筆開始算
+                Serial.printf("[觸控] 忽略疑似雜訊（位置跳動 (%d,%d)→(%d,%d)）\n", cand_x, cand_y, t.x, t.y);
+                cand_n = 0;
+            }
+            if (cand_n == 0) { cand_x = t.x; cand_y = t.y; cand_t = millis(); }
+            if (++cand_n < CONFIRM_SAMPLES) continue;
+            cand_n = 0;                                 // 確認是手指：以下照一般按下處理
+        }
+        if (t.down) up_count = 0;
+        else if (was_down) {
+            if (++up_count == 1) t_up = millis();
+            if (up_count < RELEASE_SAMPLES) continue;   // 還不確定是真的放開，維持原本的按住狀態
+        }
         if (t.down) {
             // 面板實體座標 → 看到的畫面座標（與 rotate_rows 的反向映射相同）
             const float cs = g_view_cs, sn = g_view_sn;
@@ -289,48 +506,121 @@ static void touch_task(void *) {
             const float r  = sqrtf(ix * ix + iy * iy);
             const float th = atan2f(-iy, ix) * (180.0f / (float)M_PI);   // 0 = 畫面正右方，往上為正
             if (!was_down) {
-                active    = (r >= VOL_TOUCH_R_MIN && fabsf(th) <= VOL_TOUCH_DEG);
-                last_th   = th;
-                vol_f     = (float)g_volume_pct;
-                start_vol = g_volume_pct;
                 g_touch_downs++;
-                Serial.printf("[觸控] 按下：面板 (%d,%d) → 畫面 (%d,%d)，半徑 %d，角度 %d 度%s\n",
-                              t.x, t.y, (int)(ix + 180), (int)(iy + 180), (int)r, (int)th,
-                              active ? "  ← 音量區" : "");
-                if (active) g_vol_show_until = millis() + VOL_SHOW_MS;
-            } else if (active) {
-                float d = th - last_th;
-                if (d > 180) d -= 360;
-                if (d < -180) d += 360;
-                last_th = th;
-                if (r > 60 && fabsf(d) < 40) {              // 太靠中心角度不穩；一次跳太多當作雜訊
-                    vol_f += d * (100.0f / VOL_ARC_DEG);
-                    if (vol_f < 0) vol_f = 0;
-                    if (vol_f > 100) vol_f = 100;
+                t_down = cand_t; x_start = ix; y_start = iy; max_move = 0; last_th = th;
+                last_y = iy; lp_fired = false; dragging = false;
+                if (g_list_open && r < LIST_TOUCH_R)                       zone = TZ_LIST;
+                else if (r < VOL_TOUCH_R_MIN)                              zone = TZ_TAP;
+                else if (th >= ZONE_VOL_LO && th <= ZONE_VOL_HI)           zone = TZ_VOL;
+                else if (th >= ZONE_BRI_LO || th <= ZONE_BRI_HI)           zone = TZ_BRI;
+                else if (th < ZONE_VOL_LO && g_dur_ms > 0 && g_seekable)   zone = TZ_PROG;
+                else                                                       zone = TZ_NONE;
+                if (zone == TZ_VOL) {
+                    val_f = start_val = g_volume_pct;
+                    g_vol_show_until = millis() + VOL_SHOW_MS;
+                } else if (zone == TZ_BRI) {
+                    val_f = start_val = g_bright_pct;
+                    g_bri_show_until = millis() + VOL_SHOW_MS;
+                } else if (zone == TZ_PROG) {
+                    val_f = start_val = (int)g_pos_ms;
+                    g_scrub_ms = g_pos_ms;
+                    g_scrubbing = true;
+                    g_ctl_show_until = millis() + CTL_SHOW_MS;
                 }
-                volume_set((int)lroundf(vol_f));
+                if (zone == TZ_VOL || zone == TZ_BRI || zone == TZ_PROG) g_drag_zone = zone;
+                static const char *const kz[] = { "", "  ← 音量", "  ← 亮度", "  ← 進度", "", "  ← 清單" };
+                Serial.printf("[觸控] 按下：面板 (%d,%d) → 畫面 (%d,%d)，半徑 %d，角度 %d 度%s\n",
+                              t.x, t.y, (int)(ix + 180), (int)(iy + 180), (int)r, (int)th, kz[zone]);
+            } else {
+                const float mv = sqrtf((ix - x_start) * (ix - x_start) + (iy - y_start) * (iy - y_start));
+                if (mv > max_move) max_move = mv;
+                // 中間按住不動 = 長按：開啟 / 關閉播放清單（按住時就觸發，不用等放開）
+                if ((zone == TZ_TAP || zone == TZ_LIST) && !lp_fired && !dragging &&
+                    millis() - t_down >= LONG_PRESS_MS && max_move <= TAP_MAX_MOVE) {
+                    lp_fired = true;
+                    g_list_toggle = 1;
+                    Serial.println("[觸控] 長按中間");
+                }
+                // 清單：上下拖曳捲動
+                if (zone == TZ_LIST && !lp_fired) {
+                    if (!dragging && max_move > LIST_DRAG_MIN) dragging = true;
+                    if (dragging) {
+                        const int d = (int)(iy - last_y);
+                        if (d) { __atomic_fetch_add(&g_list_scroll_px, d, __ATOMIC_SEQ_CST); last_y += d; }
+                    }
+                }
+                if (zone == TZ_VOL || zone == TZ_BRI || zone == TZ_PROG) {
+                    float d = th - last_th;
+                    if (d > 180) d -= 360;
+                    if (d < -180) d += 360;
+                    last_th = th;
+                    if (r > 60 && fabsf(d) < 40) {          // 太靠中心角度不穩；一次跳太多當作雜訊
+                        if (zone == TZ_VOL) {
+                            val_f += d * (100.0f / VOL_ARC_DEG);           // 右側：往上（角度增加）變大
+                            if (val_f < 0) val_f = 0;
+                            if (val_f > 100) val_f = 100;
+                        } else if (zone == TZ_BRI) {
+                            val_f -= d * (100.0f / VOL_ARC_DEG);           // 左側：往上是角度減少
+                            if (val_f < BRI_MIN_PCT) val_f = BRI_MIN_PCT;
+                            if (val_f > 100) val_f = 100;
+                        } else {
+                            val_f += d * ((float)g_dur_ms / PROG_ARC_DEG); // 下方：往右（角度增加）往後
+                            if (val_f < 0) val_f = 0;
+                            if (val_f > (float)g_dur_ms) val_f = (float)g_dur_ms;
+                        }
+                    }
+                    if (zone == TZ_VOL)      volume_set((int)lroundf(val_f));
+                    else if (zone == TZ_BRI) bright_set((int)lroundf(val_f));
+                    else { g_scrub_ms = (uint32_t)val_f; g_ctl_show_until = millis() + CTL_SHOW_MS; }
+                }
             }
         } else if (was_down) {
-            if (active) {
-                Serial.printf("[觸控] 放開：音量 %d → %d\n", start_vol, (int)g_volume_pct);
-                if (g_volume_pct != start_vol) volume_save();
+            const uint32_t held = t_up - t_down;
+            g_drag_zone = TZ_NONE;
+            if (zone == TZ_VOL) {
+                Serial.printf("[觸控] 放開：音量 %d → %d\n", start_val, (int)g_volume_pct);
+                if (g_volume_pct != start_val) volume_save();
+            } else if (zone == TZ_BRI) {
+                Serial.printf("[觸控] 放開：亮度 %d → %d\n", start_val, (int)g_bright_pct);
+                if (g_bright_pct != start_val) bright_save();
+            } else if (zone == TZ_PROG) {
+                const int32_t to = (int32_t)g_scrub_ms;
+                Serial.printf("[觸控] 放開：進度 %d → %d 秒\n", start_val / 1000, (int)(to / 1000));
+                if (abs(to - start_val) >= 500) g_cmd_seek_ms = to;
+                g_scrubbing = false;
+                g_ctl_show_until = millis() + CTL_SHOW_MS;
+            } else if (zone == TZ_LIST && dragging) {
+                g_list_release = 1;
+            } else if (zone == TZ_LIST && !lp_fired && held <= TAP_MAX_MS) {
+                g_list_tap = 1;
+                Serial.println("[觸控] 點一下：清單");
+            } else if (zone == TZ_TAP && !lp_fired && held <= TAP_MAX_MS && max_move <= TAP_MAX_MOVE) {
+                g_touch_tap = x_start < -TAP_SIDE_X ? 1 : x_start > TAP_SIDE_X ? 3 : 2;
+                Serial.printf("[觸控] 點一下：%s\n", g_touch_tap == 1 ? "左邊" : g_touch_tap == 3 ? "右邊" : "中間");
             }
-            active = false;
+            zone = TZ_NONE;
         }
         was_down = t.down;
     }
 }
 
-// 開機：讀回音量、準備音量條、啟動觸控
+// 開機：讀回音量、準備圓弧條、啟動觸控
 static void volume_touch_start() {
     Preferences p;
     if (p.begin("player", true)) { g_volume_pct = p.getInt("vol", 100); p.end(); }
     if (g_volume_pct < 0 || g_volume_pct > 100) g_volume_pct = 100;
-    vol_map_init();
+    arc_map_init(g_vol_arc, 0.0f, VOL_ARC_DEG * 0.5f, +1);        // 右側：由下往上
+    arc_map_init(g_bri_arc, 180.0f, VOL_ARC_DEG * 0.5f, -1);      // 左側：由下往上
+    arc_map_init(g_prog_arc, -90.0f, PROG_ARC_DEG * 0.5f, +1);    // 下方：由左往右
     // 注意：這裡不能再呼叫 ioExpander.resetTouch()（會讓已經初始化好的螢幕變全黑）。
     // 觸控晶片已在 setup() 開頭重置後設定過；萬一那時沒抓到，touch_read() 讀成功時會補設定。
     xTaskCreatePinnedToCore(touch_task, "touch", 4096, nullptr, 3, &g_touch_task_hdl, 1);
-    Serial.printf("[音量] %d%%（觸控%s）\n", (int)g_volume_pct, g_touch_seen ? "可用" : "尚未回應");
+    Serial.printf("[音量] %d%%  [亮度] %d%%（觸控%s）\n", (int)g_volume_pct, (int)g_bright_pct,
+                  g_touch_seen ? "可用" : "尚未回應");
+    Serial.println("[操作] 點畫面中間 = 暫停 / 繼續；點左 / 右 = 倒退 / 快轉 10 秒（GIF：上一個 / 下一個）；"
+                   "長按中間 = 播放清單；沿下緣左右滑 = 拖曳進度；右緣上下滑 = 音量；左緣上下滑 = 亮度");
+    Serial.printf("[清單] 內建字型：%s（%u 字，字級 %u）\n", lfont_init() ? "OK" : "讀不到",
+                  (unsigned)g_lfont.n, (unsigned)g_lfont.px);
 }
 
 // =============================================================================
@@ -363,7 +653,55 @@ struct FlushReq {
     const uint16_t *buf;      // 完整來源幀（PSRAM）
     int      notif_mode;      // 要顯示的提示（k_mode_ovl 的索引）；-1 = 不顯示
     int      vol_show;        // 要顯示的音量 0–100；-1 = 不顯示音量條
+    int      bri_show;        // 要顯示的亮度 0–100；-1 = 不顯示亮度條
+    int      prog;            // 進度條 0–1000；-1 = 不顯示
+    bool     time;            // 顯示時間膠囊（g_time_map）
+    int      icon, icon_x;    // 圓形按鈕圖示（CTL_ICON_*）與中心 x；-1 = 不顯示
+    bool     list;            // 顯示播放清單（g_list_map）
 };
+
+// 依目前狀態決定這一幀要疊哪些東西。
+//   一定要在 g_sema_flush_done 取到之後呼叫（送畫面工作這時沒在讀 g_time_map）
+static void fill_overlay_req(FlushReq &req) {
+    const uint32_t now = millis();
+    req.notif_mode = (now < g_notif_until) ? g_notif_idx : -1;
+    req.vol_show   = (now < g_vol_show_until) ? (int)g_volume_pct : -1;
+    req.bri_show   = (now < g_bri_show_until) ? (int)g_bright_pct : -1;
+    req.prog = -1; req.time = false; req.icon = -1; req.icon_x = 180;
+    const int drag = g_drag_zone;                 // 拖著某一條時，別的條先收起來
+    if (drag == TZ_VOL || drag == TZ_PROG) req.bri_show = -1;
+    if (drag == TZ_BRI || drag == TZ_PROG) req.vol_show = -1;
+    const uint32_t dur = g_dur_ms;
+    if (dur && (g_paused || g_scrubbing || now < g_ctl_show_until) && drag != TZ_VOL && drag != TZ_BRI) {
+        uint32_t pos = g_scrubbing ? g_scrub_ms : g_pos_ms;
+        if (pos > dur) pos = dur;
+        req.prog = (int)((uint64_t)pos * 1000 / dur);
+        if (req.notif_mode < 0) {                 // 和模式提示膠囊同一個位置，提示優先
+            char txt[32];
+            const bool hrs = dur >= 3600000;
+            int n = fmt_time(txt, sizeof(txt), pos, hrs);
+            n += snprintf(txt + n, sizeof(txt) - n, " / ");
+            fmt_time(txt + n, sizeof(txt) - n, dur, hrs);
+            if (strcmp(txt, g_time_text) != 0) {
+                strcpy(g_time_text, txt);
+                time_map_render(txt);
+            }
+            req.time = g_time_map != nullptr;
+        }
+    }
+    if (now < g_icon_until)  { req.icon = g_icon; req.icon_x = g_icon_x; }
+    else if (g_paused)       { req.icon = CTL_ICON_PLAY; }
+    req.list = false;
+    if (!g_list_open && g_list_map4) {    // 清單關了：釋放內部 SRAM（這時送畫面工作沒在讀）
+        heap_caps_free(g_list_map4);
+        g_list_map4 = nullptr;
+    }
+    if (g_list_open) {                    // 清單開著：只留音量 / 亮度條，其他都收起來
+        list_render();
+        req.list = g_list_map4 != nullptr;
+        req.notif_mode = -1; req.prog = -1; req.time = false; req.icon = -1;
+    }
+}
 static QueueHandle_t     g_flush_queue     = nullptr;  // 深度 1
 static SemaphoreHandle_t g_sema_flush_done = nullptr;  // Core0 flush 完成通知
 static TaskHandle_t      g_flush_task_hdl  = nullptr;
@@ -571,10 +909,53 @@ static void flush_rotated(const FlushReq &req) {
         uint16_t *chunk = g_flushBuf[cur];
 
         rotate_rows(req.buf, chunk, y, h, cs, sn);          // 與前一段 DMA 重疊
+        if (req.list) {
+            const uint32_t ul = micros();
+            // ① 深色圓底（螢幕座標）
+            for (int yy = y; yy < y + h; yy++) {
+                const float dy = yy + 0.5f - SCREEN_HEIGHT * 0.5f;
+                if (fabsf(dy) >= LIST_R) continue;
+                const float half = sqrtf((float)LIST_R * LIST_R - dy * dy);
+                int xa = (int)ceilf(SCREEN_WIDTH * 0.5f - half - 0.5f), xb = (int)(SCREEN_WIDTH * 0.5f + half - 0.5f);
+                if (xa < 0) xa = 0;
+                if (xb > SCREEN_WIDTH - 1) xb = SCREEN_WIDTH - 1;
+                uint16_t *d = chunk + (uint32_t)(yy - y) * SCREEN_WIDTH;
+                for (int x = xa; x <= xb; x++) {
+                    uint16_t p = (uint16_t)((d[x] >> 8) | (d[x] << 8));
+                    p = (uint16_t)((p >> 2) & 0x39E7);
+                    d[x] = (uint16_t)((p >> 8) | (p << 8));
+                }
+            }
+            // ② 文字（只處理每行文字的矩形）
+            static uint8_t lut[16] = { 0 };
+            if (!lut[2]) for (int n = 1; n < 16; n++) lut[n] = (uint8_t)(((n - 1) * 15 + 7) / 14);
+            const uint8_t *m4 = g_list_map4;
+            for (int k = 0; k < g_list_nrects; k++) {
+                const ListRect r = g_list_rects[k];
+                draw_rot_rect(chunk, y, h, cs, sn, SCREEN_WIDTH / 2 - LIST_R + r.x0, SCREEN_HEIGHT / 2 - LIST_R + r.y0,
+                              r.w, r.h,
+                              [m4, r](uint32_t ux, uint32_t uy, uint16_t &d) {
+                                  const uint32_t i = (uy + r.y0) * LIST_D + ux + r.x0;
+                                  const uint8_t n = (m4[i >> 1] >> ((i & 1) * 4)) & 15;
+                                  if (n > 1) d = ovl_white(d, lut[n]);
+                              });
+            }
+            g_list_draw_us += micros() - ul;
+            if (y == 0) g_list_draws++;
+        }
         if (req.notif_mode >= 0)
             draw_mode_overlay_rows(chunk, y, h, cs, sn, req.notif_mode);
+        if (req.prog >= 0)
+            draw_arc_rows(chunk, y, h, cs, sn, g_prog_arc, arc_thr_permille(req.prog));
+        if (req.time)
+            draw_ovl_map(chunk, y, h, cs, sn, g_time_map, TIME_OVL_X0, TIME_OVL_Y0, TIME_OVL_W, TIME_OVL_H);
+        if (req.icon >= 0)
+            draw_ovl_map(chunk, y, h, cs, sn, k_ctl_icon[req.icon], req.icon_x - CTL_ICON_D / 2,
+                         SCREEN_HEIGHT / 2 - CTL_ICON_D / 2, CTL_ICON_D, CTL_ICON_D);
         if (req.vol_show >= 0)
-            draw_volume_rows(chunk, y, h, cs, sn, req.vol_show);
+            draw_arc_rows(chunk, y, h, cs, sn, g_vol_arc, arc_thr_pct(req.vol_show));
+        if (req.bri_show >= 0)
+            draw_arc_rows(chunk, y, h, cs, sn, g_bri_arc, arc_thr_pct(req.bri_show));
 
         if (active) spi_device_polling_end(g_lcd_spi, portMAX_DELAY);
 
@@ -776,9 +1157,25 @@ static BtnAction poll_buttons() {
             volume_save();
             Serial.printf("[音量] %d%%\n", (int)g_volume_pct);
         }
+        if (c == 'k') g_cmd_pause = 1;                    // 'k'：暫停 / 繼續（同點畫面中間）
+        if (c == 'j') g_cmd_skip = g_cmd_skip - 1;        // 'j'：倒退 10 秒（GIF：上一個）
+        if (c == 'l') g_cmd_skip = g_cmd_skip + 1;        // 'l'：快轉 10 秒（GIF：下一個）
+        if (c >= '0' && c <= '9' && g_dur_ms)             // '0'–'9'：跳到全長的 0%–90%
+            g_cmd_seek_ms = (int32_t)((uint64_t)g_dur_ms * (c - '0') / 10);
+        if (c == '[' || c == ']') {                       // '[' / ']'：亮度減加 10
+            bright_set(g_bright_pct + (c == ']' ? 10 : -10));
+            bright_save();
+            Serial.printf("[亮度] %d%%\n", (int)g_bright_pct);
+        }
+        if (c == 'T') { g_touch_dump = !g_touch_dump; Serial.printf("[觸控] 原始資料 %s\n", g_touch_dump ? "開" : "關"); }
+        if (c == 'L') g_list_toggle = 1;                  // 'L'：開 / 關播放清單（同長按中間）
+        if (c == '<' || c == '>')                         // '<' / '>'：清單往上 / 往下捲一行
+            __atomic_fetch_add(&g_list_scroll_px, c == '<' ? LIST_ROW_H : -LIST_ROW_H, __ATOMIC_SEQ_CST);
+        if (c == '.') g_list_tap = 1;                    // '.'：播清單正中間那一行（同點一下清單）
         if (c == 'n') return BTN_NEXT;   // 序列埠指令 'n'：下一個檔案（測試用）
         if (c == 'u') return BTN_USB;    // 序列埠指令 'u'：USB 隨身碟模式（同長按 BOOT）
     }
+    if (list_poll()) return BTN_NEXT;    // 在播放清單選了檔案
     // 模式按鈕（GPIO6）：實際偵測在 btn2_tick()（每 5ms 一次），這裡只取結果
     handle_btn2_evt();
     if (digitalRead(BTN_PIN) == LOW) {
@@ -799,6 +1196,10 @@ static BtnAction poll_buttons() {
         }
         bool longp = millis() - t_hold >= 3000;
         btn_wait_release();
+        if (!longp && g_list_open) {     // 清單開著：短按 BOOT = 退出清單（不換下一個）
+            list_set_open(false);
+            return BTN_NONE;
+        }
         return longp ? BTN_USB : BTN_NEXT;
     }
     return BTN_NONE;
@@ -910,7 +1311,29 @@ static void *gif_alloc_fast(size_t sz) {
     return p ? p : ps_malloc(sz);
 }
 
+// 暫停中：每 40ms 把最後一幀再送一次（畫面才會跟著板子轉正，控制介面也會更新）
+//   呼叫前必須已經送出過至少一幀（有一個 g_sema_flush_done 等著取）
+#define PAUSE_REFRESH_MS 40
+static void refresh_paused_frame(const uint16_t *last, uint32_t &t_last) {
+    if (millis() - t_last < PAUSE_REFRESH_MS) { vTaskDelay(pdMS_TO_TICKS(5)); return; }
+    xSemaphoreTake(g_sema_flush_done, portMAX_DELAY);
+    FlushReq req;
+    req.buf = last;
+    fill_overlay_req(req);
+    xQueueSend(g_flush_queue, &req, portMAX_DELAY);
+    t_last = millis();
+}
+
+// 開始播一個檔案：清掉上一個檔案留下的控制狀態與沒處理的指令
+static void player_reset_state() {
+    g_paused = false; g_go_prev = false; g_scrubbing = false;
+    g_dur_ms = 0; g_pos_ms = 0; g_seekable = false;
+    g_icon_until = 0; g_ctl_show_until = 0;
+    take_player_cmd();
+}
+
 static bool show_gif(const char *path) {
+    player_reset_state();
     if (!g_psram_buf[0] || !g_psram_buf[1]) {
         Serial.println("[GIF] 無 PSRAM 幀緩衝");
         return false;
@@ -973,9 +1396,11 @@ static bool show_gif(const char *path) {
 
 #define SLIDE_MS 10000   // 每張播放時長（毫秒）
 
+    uint32_t pause_t0 = 0, refresh_t = 0;
+
     while (!skipped) {
-        // ── 10 秒後切下一張（單一播放模式不切換）────────────────────────
-        if (g_play_mode != MODE_SINGLE && millis() - slide_t >= SLIDE_MS) { skipped = true; break; }
+        // ── 10 秒後切下一張（單一播放模式不切換；暫停中不計時）──────────
+        if (!g_paused && g_play_mode != MODE_SINGLE && millis() - slide_t >= SLIDE_MS) { skipped = true; break; }
 
         // ── 按鈕 ──────────────────────────────────────────────────────────
         BtnAction act = poll_buttons();
@@ -983,10 +1408,30 @@ static bool show_gif(const char *path) {
             // 先等 Core0 送完最後一幀，避免與綠屏搶 SPI
             if (frame_num > 0) { xSemaphoreTake(g_sema_flush_done, portMAX_DELAY); frame_num = 0; }
             gGif.close(); free(turbo); free(buf);
+            g_paused = false;
             enter_usb_mode();
             return false;
         }
         if (act == BTN_NEXT) { user_btn = true; break; }
+
+        // ── 觸控 / 序列埠控制：點中間 = 暫停 / 繼續；點左右 = 上一個 / 下一個 ──
+        PlayerCmd cmd = take_player_cmd();
+        if (cmd.pause) {
+            g_paused = !g_paused;
+            if (g_paused) pause_t0 = millis();
+            else          slide_t += millis() - pause_t0;      // 暫停的時間不算進這張的播放時間
+            Serial.printf("[播放] %s\n", g_paused ? "暫停" : "繼續");
+        }
+        if (cmd.skip) {
+            g_go_prev = cmd.skip < 0;
+            user_btn = true;
+            break;
+        }
+        if (g_paused) {
+            if (frame_num > 0) refresh_paused_frame(g_psram_buf[1 - g_decode_idx], refresh_t);
+            else vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
 
         // ① Core1 Turbo 解碼當前幀 → g_psram_buf[g_decode_idx]
         //    （Core0 此時正在讀另一張緩衝做旋轉 + flush）
@@ -1016,8 +1461,7 @@ static bool show_gif(const char *path) {
         // ④ 送給 Core0：旋轉 + 模式提示 + SPI
         FlushReq req;
         req.buf         = g_psram_buf[g_decode_idx];
-        req.notif_mode = (millis() < g_notif_until) ? g_notif_idx : -1;
-        req.vol_show   = (millis() < g_vol_show_until) ? (int)g_volume_pct : -1;
+        fill_overlay_req(req);
         xQueueSend(g_flush_queue, &req, portMAX_DELAY);
 
         // ⑤ 切換解碼緩衝
@@ -1064,6 +1508,7 @@ static bool show_gif(const char *path) {
     gGif.close();
     free(turbo);
     free(buf);
+    g_paused = false;
     Serial.printf("[GIF] 跳下一張: %s (%dx%d → %dx%d)\n",
                   path, g_ctx.imgW, g_ctx.imgH, g_ctx.outW, g_ctx.outH);
     return user_btn;
@@ -1105,8 +1550,45 @@ static void make_posix_path(char *out, size_t n, const char *path) {
     snprintf(out, n, "%s%s", g_root, path);
 }
 
+// 影片跳轉：讓聲音停下來 → 請讀檔 task 移過去 → 丟掉佇列裡的舊幀 → 依新位置重新對時
+//   成功時更新 vf（下一幀的編號）與 loop_base_us（聲音時鐘和影片時間的對應）
+static bool mjpeg_seek(AviStream *st, AudioOut *au, uint32_t frame, int64_t &loop_base_us, uint32_t &vf) {
+    const uint32_t t0 = millis();
+    if (au) {
+        au->go = false;
+        while (!au->idle && millis() - t0 < 200) vTaskDelay(1);
+        i2s_zero_dma_buffer(AUDIO_I2S_PORT);   // 喇叭裡剩的舊聲音也不要
+    }
+    st->seek_frame = frame;
+    st->seek_pending = true;
+    for (;;) {
+        AviMsg m;
+        if (xQueueReceive(st->full_q, &m, pdMS_TO_TICKS(15000)) != pdTRUE) {
+            Serial.println("[播放] 跳轉逾時");
+            return false;
+        }
+        if (!m.seeked) {                        // 跳轉前已經讀好的幀：不要了
+            if (m.slot >= 0) xQueueSend(st->free_q, &m.slot, 0);
+            continue;
+        }
+        if (m.error) {
+            Serial.println("[播放] 這個影片沒有索引，不能跳轉");
+            g_seekable = false;
+            return false;
+        }
+        vf = m.frame;
+        if (au) loop_base_us = ((int64_t)m.audio_pos - (int64_t)m.aud_media) * 1000000LL / st->aud_rate;
+        g_pos_ms = (uint32_t)((uint64_t)vf * st->us_per_frame / 1000);
+        char t[16];
+        fmt_time(t, sizeof(t), g_pos_ms, g_dur_ms >= 3600000);
+        Serial.printf("[播放] 跳到 %s（第 %u 幀），花了 %lu ms\n", t, (unsigned)vf, (unsigned long)(millis() - t0));
+        return true;
+    }
+}
+
 // 回傳 true = 使用者短按要切下一個
 static bool show_mjpeg(const char *path) {
+    player_reset_state();
     if (!g_psram_buf[0] || !g_psram_buf[1]) return false;
 
     char ppath[160];
@@ -1121,8 +1603,12 @@ static bool show_mjpeg(const char *path) {
     JPEGDEC *jpeg = new (jmem) JPEGDEC();
 
     float fps_nominal = 1e6f / st->us_per_frame;
-    Serial.printf("[AVI] %s  %dx%d  %.2f fps  %u 幀  %.1f MB\n", path, st->width, st->height,
-                  fps_nominal, (unsigned)st->frames_total, st->br.file_size / 1048576.0);
+    const uint32_t frames_all = st->frames_all ? st->frames_all : st->frames_total;
+    g_dur_ms   = (uint32_t)((uint64_t)frames_all * st->us_per_frame / 1000);
+    g_seekable = frames_all > 0;
+    Serial.printf("[AVI] %s  %dx%d  %.2f fps  %u 幀（%u:%02u）  %.1f MB\n", path, st->width, st->height,
+                  fps_nominal, (unsigned)frames_all, (unsigned)(g_dur_ms / 60000), (unsigned)(g_dur_ms / 1000 % 60),
+                  st->br.file_size / 1048576.0);
 
     // 有聲音就以聲音為時鐘：畫面依「喇叭播到哪」顯示，解碼跟不上就跳幀
     AudioOut *au = nullptr;
@@ -1150,17 +1636,81 @@ static bool show_mjpeg(const char *path) {
     uint32_t fps_t = millis(), fps_n = 0, drop_n = 0;
     uint32_t p_dec = 0, p_wait_rd = 0, p_wait_fl = 0, bytes0 = st->bytes_read;
     uint32_t next_due = micros();
+    bool     step_one = false;      // 暫停中跳轉 / 拖曳預覽：顯示新位置的一幀，然後停住
+    uint32_t refresh_t = 0;
+    bool     scrub_prev = false;    // 拖曳預覽中（手指還在下方圓弧上）
+    bool     scrub_moved = false;   // 這次拖曳有跳過去預覽
+    uint32_t scrub_shown = 0, scrub_t = 0;
 
     for (;;) {
         BtnAction act = poll_buttons();
         if (act == BTN_USB)  { go_usb = true; break; }
         if (act == BTN_NEXT) { user_btn = true; break; }
 
+        // ── 觸控 / 序列埠控制 ─────────────────────────────────────────────
+        PlayerCmd cmd = take_player_cmd();
+        if (cmd.pause) {
+            g_paused = !g_paused;
+            if (au && frame_num > 0) au->go = !g_paused;   // 聲音停住 = 聲音時鐘停住，畫面也跟著停
+            if (!g_paused) {
+                next_due = micros();
+                // 統計重新算：暫停期間沒有播放，混進去 FPS 會變得很怪
+                p_dec = p_wait_rd = p_wait_fl = 0; g_prof_flush = 0; g_prof_gyro = 0;
+                fps_n = 0; drop_n = 0; late_n = 0; bytes0 = st->bytes_read; fps_t = millis();
+            }
+            g_ctl_show_until = millis() + CTL_SHOW_MS;
+            char t[16];
+            fmt_time(t, sizeof(t), g_pos_ms, g_dur_ms >= 3600000);
+            Serial.printf("[播放] %s（%s）\n", g_paused ? "暫停" : "繼續", t);
+        }
+        int32_t seek_ms = cmd.seek_ms;
+        // ── 拖曳進度條：手指還在滑時就跳過去顯示那一幀（不出聲），放開後從那裡繼續播 ──
+        const bool scrubbing = g_scrubbing && g_seekable;
+        if (scrubbing) {
+            if (!scrub_prev) { scrub_prev = true; scrub_moved = false; scrub_shown = g_pos_ms; }
+            const uint32_t want = g_scrub_ms;
+            const uint32_t diff = want > scrub_shown ? want - scrub_shown : scrub_shown - want;
+            if (seek_ms < 0 && !step_one && diff * 1000 >= st->us_per_frame &&
+                millis() - scrub_t >= SCRUB_PREVIEW_MS) {
+                uint32_t k = (uint32_t)((uint64_t)want * 1000 / st->us_per_frame);
+                if (frames_all && k >= frames_all) k = frames_all - 1;
+                if (mjpeg_seek(st, au, k, loop_base_us, vf)) { step_one = true; scrub_moved = true; }
+                scrub_shown = want;
+                scrub_t = millis();
+            }
+        } else if (scrub_prev) {
+            scrub_prev = false;
+            // 放開：預覽過就從手指最後的位置開始播（觸控那邊位置變化太小時不會送跳轉指令）
+            if (scrub_moved && seek_ms < 0) seek_ms = (int32_t)g_scrub_ms;
+        }
+        if (cmd.skip) {
+            int64_t to = (int64_t)g_pos_ms + (int64_t)cmd.skip * SKIP_SEC * 1000;
+            if (to < 0) to = 0;
+            if (to > (int64_t)g_dur_ms) to = g_dur_ms;
+            seek_ms = (int32_t)to;
+            show_icon(cmd.skip < 0 ? CTL_ICON_REW : CTL_ICON_FWD, cmd.skip < 0 ? 95 : 265);
+        }
+        if (seek_ms >= 0 && g_seekable) {
+            uint32_t k = (uint32_t)((uint64_t)seek_ms * 1000 / st->us_per_frame);
+            if (frames_all && k >= frames_all) k = frames_all - 1;
+            if (mjpeg_seek(st, au, k, loop_base_us, vf)) {
+                step_one = g_paused || scrubbing;
+                next_due = micros();
+            }
+            g_ctl_show_until = millis() + CTL_SHOW_MS;
+        }
+        if ((g_paused || scrubbing) && !step_one) {
+            if (frame_num > 0) refresh_paused_frame(g_psram_buf[g_decode_idx ^ 1], refresh_t);
+            else vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
         // ① 等預讀好的下一幀
         uint32_t u0 = micros();
         AviMsg m;
         if (xQueueReceive(st->full_q, &m, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
         uint32_t u1 = micros();
+        if (m.seeked) continue;      // 逾時之後才到的跳轉結果（沒有 slot）
         if (m.eof) {
             xQueueSend(st->free_q, &m.slot, 0);
             if (m.error) { Serial.println("[AVI] 讀檔錯誤，停止播放"); break; }
@@ -1173,6 +1723,7 @@ static bool show_mjpeg(const char *path) {
 
         // 這幀應該在聲音時間 target 顯示；已經落後超過一幀就跳過不解碼
         int64_t target = loop_base_us + (int64_t)vf * st->us_per_frame;
+        g_pos_ms = (uint32_t)((uint64_t)vf * st->us_per_frame / 1000);
         vf++;
         if (au && au->go && audio_clock_us(au) > target + st->us_per_frame) {
             xQueueSend(st->free_q, &m.slot, 0);
@@ -1199,7 +1750,7 @@ static bool show_mjpeg(const char *path) {
         uint32_t u3 = micros();
         if (au) {
             if (!au->go) {
-                au->go = true;   // 第一幀 → 開始出聲
+                if (!g_paused && !scrubbing) au->go = true;   // 第一幀（或跳轉後第一幀）→ 開始出聲；暫停 / 拖曳中不出聲
             } else {
                 // 等聲音播到這幀的時間（聲音卡住時最多等兩幀，避免畫面卡死）
                 uint32_t w0 = micros();
@@ -1210,12 +1761,12 @@ static bool show_mjpeg(const char *path) {
         }
         FlushReq req;
         req.buf         = g_psram_buf[g_decode_idx];
-        req.notif_mode = (millis() < g_notif_until) ? g_notif_idx : -1;
-        req.vol_show   = (millis() < g_vol_show_until) ? (int)g_volume_pct : -1;
+        fill_overlay_req(req);
         xQueueSend(g_flush_queue, &req, portMAX_DELAY);
         g_decode_idx ^= 1;
         g_frameBuf    = g_psram_buf[g_decode_idx];
         frame_num++;
+        step_one = false;
 
         p_dec += u2 - u1; p_wait_rd += u1 - u0; p_wait_fl += u3 - u2;
         fps_n++;
@@ -1245,6 +1796,7 @@ static bool show_mjpeg(const char *path) {
     jpeg->~JPEGDEC();
     heap_caps_free(jmem);
     avi_close(st);
+    g_paused = false; g_dur_ms = 0; g_seekable = false; g_scrubbing = false;
     Serial.printf("[AVI] 結束: %s\n", path);
     if (go_usb) { enter_usb_mode(); return false; }
     return user_btn;
@@ -1303,6 +1855,144 @@ static void scan_images() {
     Serial.printf("[%s] 共 %d 個 GIF、%d 個影片\n", storage_name(), n_gif, n_avi);
 }
 
+// =============================================================================
+// 播放清單（畫面與操作）
+// =============================================================================
+static int      g_list_scroll = 0;        // 捲動位置（像素）：第 i 行在畫面中心時 = i × LIST_ROW_H
+static uint32_t g_list_until  = 0;
+static bool     g_list_dirty  = true;
+static int      g_list_drawn_idx = -1;
+
+static void list_set_open(bool open) {
+    g_list_open = open;
+    if (open) {
+        g_list_scroll = g_play_idx * LIST_ROW_H;
+        g_list_until  = millis() + LIST_IDLE_MS;
+        g_list_dirty  = true;
+    }
+    Serial.printf("[清單] %s\n", open ? "開啟" : "關閉");
+}
+
+// 主程式呼叫：處理觸控 / 序列埠送來的清單操作。回傳 true = 選了檔案（g_jump_to 已設定）
+static bool list_poll() {
+    if (__atomic_exchange_n(&g_list_toggle, 0, __ATOMIC_SEQ_CST)) list_set_open(!g_list_open && g_img_count > 0);
+    const int32_t d = __atomic_exchange_n(&g_list_scroll_px, 0, __ATOMIC_SEQ_CST);
+    const int32_t tap = __atomic_exchange_n(&g_list_tap, 0, __ATOMIC_SEQ_CST);
+    const int32_t rel = __atomic_exchange_n(&g_list_release, 0, __ATOMIC_SEQ_CST);
+    if (!g_list_open) return false;
+    const uint32_t now = millis();
+    if (d) {
+        g_list_scroll -= d;                       // 手指往上（d < 0）→ 內容往上 → 看到後面的檔案
+        const int maxs = (g_img_count - 1) * LIST_ROW_H;
+        if (g_list_scroll < 0) g_list_scroll = 0;
+        if (g_list_scroll > maxs) g_list_scroll = maxs;
+        g_list_dirty = true;
+        g_list_until = now + LIST_IDLE_MS;
+    }
+    if (rel || tap) {                             // 放開 / 點一下：對齊到最近的一行
+        const int snapped = (int)lroundf((float)g_list_scroll / LIST_ROW_H) * LIST_ROW_H;
+        if (snapped != g_list_scroll) { g_list_scroll = snapped; g_list_dirty = true; }
+        g_list_until = now + LIST_IDLE_MS;
+    }
+    if (tap) {                                    // 點一下（任何地方）= 播正中間那一行
+        const int i = g_list_scroll / LIST_ROW_H;
+        if (i >= 0 && i < g_img_count) {
+            Serial.printf("[清單] 選了第 %d 個：%s\n", i, g_img_paths[i]);
+            list_set_open(false);
+            g_jump_to = i;
+            return true;
+        }
+    }
+    if (g_list_drawn_idx != g_play_idx) g_list_dirty = true;   // 換檔了：重畫底色
+    if ((int32_t)(now - g_list_until) >= 0) list_set_open(false);
+    return false;
+}
+
+// 畫清單點陣（在 fill_overlay_req 裡呼叫：送畫面工作這時沒在讀 g_list_map）
+static void list_render() {
+    if (!g_list_map4) {
+        g_list_map4 = (uint8_t *)heap_caps_malloc(LIST_D * LIST_D / 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!g_list_map4) g_list_map4 = (uint8_t *)ps_malloc(LIST_D * LIST_D / 2);   // 內部 SRAM 不夠就放 PSRAM（較慢）
+        if (!g_list_map4) return;
+        g_list_dirty = true;
+    }
+    if (!g_list_dirty) return;
+    if (!g_list_map && !(g_list_map = (uint8_t *)ps_malloc(LIST_D * LIST_D))) return;
+    g_list_dirty = false;
+    const uint32_t ur = micros();
+    int nrects = 0;
+    g_list_drawn_idx = g_play_idx;
+    uint8_t *m = g_list_map;
+    for (int y = 0; y < LIST_D; y++) {                 // 深色圓底
+        const float dy = y + 0.5f - LIST_R;
+        for (int x = 0; x < LIST_D; x++) {
+            const float dx = x + 0.5f - LIST_R;
+            m[y * LIST_D + x] = (dx * dx + dy * dy <= (float)LIST_R * LIST_R) ? 0x80 : 0;
+        }
+    }
+    {                                                     // 正中間的選取底色條（固定在中間，檔名捲過去）
+        const int y0 = LIST_R - LIST_ROW_H / 2 + 3, y1 = LIST_R + LIST_ROW_H / 2 - 3;
+        for (int y = y0; y < y1; y++)
+            for (int x = 10; x < LIST_D - 10; x++) {
+                uint8_t &v = m[y * LIST_D + x];
+                if (v & 0x80) v = 0x80 | 3;
+            }
+        ListRect &r = g_list_rects[nrects++];
+        r.x0 = 10; r.y0 = (int16_t)y0; r.w = LIST_D - 20; r.h = (int16_t)(y1 - y0);
+    }
+    for (int i = 0; i < g_img_count; i++) {
+        const int yc = i * LIST_ROW_H - g_list_scroll;    // 這一行中心（相對圓心）
+        if (abs(yc) > LIST_R - 12) continue;
+        const int edge = abs(yc) + LIST_ROW_H / 2 - 6;    // 這一行離圓心最遠的地方
+        const int halfw = edge < LIST_TEXT_R ? (int)sqrtf((float)(LIST_TEXT_R * LIST_TEXT_R - edge * edge)) : 0;
+        if (halfw < 30) continue;
+        // 顯示名稱：去掉開頭的 / 和副檔名
+        const char *name = g_img_paths[i];
+        while (*name == '/') name++;
+        const char *dot = strrchr(name, '.');
+        const int len = dot && dot > name ? (int)(dot - name) : (int)strlen(name);
+        const int cy = LIST_R + yc;
+        const int by = cy + 7;                            // 基線（中日文字的筆畫大約在基線上方 14 像素內）
+        char buf[PATH_LEN + 8];                           // 正在播的檔案前面加「▶ 」
+        int blen = 0;
+        if (i == g_play_idx) { memcpy(buf, "\xE2\x96\xB6 ", 4); blen = 4; }
+        memcpy(buf + blen, name, len);
+        blen += len;
+        buf[blen] = 0;
+        // 正中間那一行（選中的）字最亮，其他行暗一點
+        const int tw = lfont_draw_centered(m, LIST_D, LIST_D, LIST_R, by, buf, blen, 2 * halfw,
+                                           abs(yc) < LIST_ROW_H / 2 ? 15 : 9);
+        // 記下這一行要疊的範圍（字的上下緣）；和中間底色條重疊的部分切掉（底色條那塊已經整條記過，
+        // 重複疊會讓那裡的白色疊兩次、變得比較亮）
+        int x0 = LIST_R - tw / 2 - 2, x1 = LIST_R + tw / 2 + 2;
+        int y0 = cy - LIST_ROW_H / 2, y1 = cy + LIST_ROW_H / 2;
+        if (x0 < 0) x0 = 0;
+        if (x1 > LIST_D) x1 = LIST_D;
+        if (y0 < 0) y0 = 0;
+        if (y1 > LIST_D) y1 = LIST_D;
+        const ListRect band = g_list_rects[0];
+        const int pieces[2][2] = { { y0, y1 < band.y0 ? y1 : band.y0 },
+                                   { y0 > band.y0 + band.h ? y0 : band.y0 + band.h, y1 } };
+        for (int k = 0; k < 2; k++) {
+            if (pieces[k][1] <= pieces[k][0] || nrects >= LIST_MAX_RECTS) continue;
+            ListRect &r = g_list_rects[nrects++];
+            r.x0 = (int16_t)x0; r.y0 = (int16_t)pieces[k][0];
+            r.w = (int16_t)(x1 - x0); r.h = (int16_t)(pieces[k][1] - pieces[k][0]);
+        }
+    }
+    g_list_nrects = nrects;
+    g_list_render_us += micros() - ur;
+    g_list_renders++;
+    for (int i = 0; i < LIST_D * LIST_D; i += 2) {       // 壓成 4 bits 給送畫面工作用
+        uint8_t q[2];
+        for (int k = 0; k < 2; k++) {
+            const uint8_t v = m[i + k];
+            q[k] = (v & 0x80) ? (uint8_t)(1 + ((v & 15) * 14 + 7) / 15) : 0;
+        }
+        g_list_map4[i >> 1] = (uint8_t)(q[0] | (q[1] << 4));
+    }
+}
+
 static void print_status() {
     Serial.printf("[狀態] 韌體版本 %s（識別碼 %s，程式區 %s）\n",
                   fw_running_stamp_text(), fw_running_id(), fw_running_slot());
@@ -1325,8 +2015,14 @@ static void print_status() {
     Serial.printf("[狀態] 畫面方向：%s（鎖定角度 %.1f 度，目前陀螺儀 %.1f 度）\n",
                   g_auto_rotate ? "自動旋轉" : "固定方向",
                   (float)g_lock_angle * 57.29578f, g_angle_rad * 57.29578f);
-    Serial.printf("[狀態] 音量 %d%%  觸控%s（晶片 ID 0x%02X，偵測到 %u 次觸碰）\n",
-                  (int)g_volume_pct, g_touch_seen ? "可用" : "尚未回應", g_touch_chip_id, (unsigned)g_touch_downs);
+    Serial.printf("[狀態] 清單：重畫 %u 次（平均 %u us）、疊上畫面 %u 次（平均每幀 %u us）\n",
+                  (unsigned)g_list_renders, g_list_renders ? (unsigned)(g_list_render_us / g_list_renders) : 0,
+                  (unsigned)g_list_draws, g_list_draws ? (unsigned)(g_list_draw_us / g_list_draws) : 0);
+    Serial.printf("[狀態] 亮度 %d%%  %s  位置 %u / %u 秒\n", (int)g_bright_pct, g_paused ? "暫停中" : "播放中",
+                  (unsigned)(g_pos_ms / 1000), (unsigned)(g_dur_ms / 1000));
+    Serial.printf("[狀態] 音量 %d%%  觸控%s（晶片 ID 0x%02X，偵測到 %u 次觸碰、濾掉 %u 次雜訊）\n",
+                  (int)g_volume_pct, g_touch_seen ? "可用" : "尚未回應", g_touch_chip_id, (unsigned)g_touch_downs,
+                  (unsigned)g_touch_ghosts);
     Serial.printf("[狀態] USB 傳輸轉交給 USB task：%u 次（等不到完成 %u 次）  被電腦重置 %u 次\n",
                   (unsigned)g_usb_xfer_fwd, (unsigned)g_usb_xfer_fwd_to, (unsigned)g_usb_unmounts);
     Serial.printf("[狀態] SD 指令：等 ready 逾時 %u 次（當時狀態 0x%x）  救回重讀成功 %u 次  指令錯誤 %u 次（最後 CMD%u, 0x%x）\n",
@@ -1395,6 +2091,7 @@ void setup() {
         Wire.begin(I2C_SDA, I2C_SCL, 400000UL);
         ioExpander.begin();            // SD 卡的 D3 腳在 IO 擴充晶片上
         backlight_init();
+        bright_load();
         ioExpander.resetLCD();
         ioExpander.resetTouch();
         if (display_init()) display_fill_screen(0xFFE0);   // 黃屏 = 隨身碟模式準備中
@@ -1443,6 +2140,7 @@ void setup() {
     Serial.printf("[TCA9554] %s\n", tca_ok ? "OK" : "FAIL");
 
     backlight_init();
+    bright_load();                // 亮度設定（NVS）
     ioExpander.resetLCD();
     ioExpander.resetTouch();
     touch_begin();                // 觸控晶片剛重置完還醒著，趁現在設定（一定要在螢幕初始化之前：
@@ -1693,8 +2391,20 @@ void loop() {
 
     static int idx = 0;
     if (idx >= g_img_count) idx = 0;   // 重新掃描後檔案數可能變少
+    g_play_idx = idx;
     bool user_skip = show_media(g_img_paths[idx]);
     if (usb_msc_active()) return;      // 播放中長按進了 USB 模式
+    const int32_t jump = __atomic_exchange_n(&g_jump_to, -1, __ATOMIC_SEQ_CST);
+    if (jump >= 0 && jump < g_img_count) {   // 在播放清單選了檔案
+        g_go_prev = false;
+        idx = jump;
+        return;
+    }
+    if (g_go_prev) {                   // 點左邊（GIF）→ 上一個
+        g_go_prev = false;
+        idx = (idx - 1 + g_img_count) % g_img_count;
+        return;
+    }
     // 決定下一張索引：
     //   使用者按鍵 → 任何模式都推進（單一模式也可手動切換）
     //   計時自動切換 → 依模式決定
