@@ -337,11 +337,10 @@ static volatile uint32_t g_ctl_show_until = 0;
 static volatile int32_t  g_icon = -1, g_icon_x = 180;
 static volatile uint32_t g_icon_until = 0;
 
-// ── 播放清單：長按畫面中間開啟；上下滑捲動，放開時對齊到最近的一行；──────────
-//   正中間那一行（有底色條、字最亮）= 選中的檔案，點畫面任何地方就播它（螢幕小，不用對準）。
-//   退出：短按 BOOT 鍵、再長按一次中間，或 10 秒沒操作自動關閉。
-//   畫面：中間一個深色圓，檔名一行一行置中排列（越靠上下邊緣可用寬度越窄，太長就截斷），
-//   正在播的檔案前面有「▶」。開啟時一開始捲到正在播的那一行。
+// ── 選單（兩層，內容見下面「選單」那一段）：長按畫面中間開啟；上下滑捲動，放開時對齊到最近的一行；
+//   正中間那一行（有底色條、字最亮）= 選中的那一行，點畫面任何地方就選它（螢幕小，不用對準）。
+//   退出：短按 BOOT 鍵回上一層、再長按一次中間，或 10 秒沒操作自動關閉。
+//   畫面：中間一個深色圓，文字一行一行置中排列（越靠上下邊緣可用寬度越窄，太長就截斷）。
 #define LONG_PRESS_MS  600        // 按住不動這麼久 = 長按
 #define LIST_R         148        // 清單圓的半徑（外面一圈留給音量 / 亮度 / 進度的滑動手勢）
 #define LIST_D         (LIST_R * 2)
@@ -374,6 +373,7 @@ static int      g_list_nrects = 0;
 static void list_render();
 static bool list_poll();
 static void list_set_open(bool open);
+static void menu_back();
 
 struct PlayerCmd { bool pause = false; int skip = 0; int32_t seek_ms = -1; };
 
@@ -534,7 +534,7 @@ static void touch_task(void *) {
             } else {
                 const float mv = sqrtf((ix - x_start) * (ix - x_start) + (iy - y_start) * (iy - y_start));
                 if (mv > max_move) max_move = mv;
-                // 中間按住不動 = 長按：開啟 / 關閉播放清單（按住時就觸發，不用等放開）
+                // 中間按住不動 = 長按：開啟 / 關閉選單（按住時就觸發，不用等放開）
                 if ((zone == TZ_TAP || zone == TZ_LIST) && !lp_fired && !dragging &&
                     millis() - t_down >= LONG_PRESS_MS && max_move <= TAP_MAX_MOVE) {
                     lp_fired = true;
@@ -618,7 +618,8 @@ static void volume_touch_start() {
     Serial.printf("[音量] %d%%  [亮度] %d%%（觸控%s）\n", (int)g_volume_pct, (int)g_bright_pct,
                   g_touch_seen ? "可用" : "尚未回應");
     Serial.println("[操作] 點畫面中間 = 暫停 / 繼續；點左 / 右 = 倒退 / 快轉 10 秒（GIF：上一個 / 下一個）；"
-                   "長按中間 = 播放清單；沿下緣左右滑 = 拖曳進度；右緣上下滑 = 音量；左緣上下滑 = 亮度");
+                   "長按中間 = 選單（播放清單、模式、畫面方向）；"
+                   "沿下緣左右滑 = 拖曳進度；右緣上下滑 = 音量；左緣上下滑 = 亮度");
     Serial.printf("[清單] 內建字型：%s（%u 字，字級 %u）\n", lfont_init() ? "OK" : "讀不到",
                   (unsigned)g_lfont.n, (unsigned)g_lfont.px);
 }
@@ -657,7 +658,7 @@ struct FlushReq {
     int      prog;            // 進度條 0–1000；-1 = 不顯示
     bool     time;            // 顯示時間膠囊（g_time_map）
     int      icon, icon_x;    // 圓形按鈕圖示（CTL_ICON_*）與中心 x；-1 = 不顯示
-    bool     list;            // 顯示播放清單（g_list_map）
+    bool     list;            // 顯示選單（g_list_map）
 };
 
 // 依目前狀態決定這一幀要疊哪些東西。
@@ -1073,8 +1074,15 @@ static void btn2_start() {
 }
 
 // 切換到下一個播放模式，並在畫面上顯示提示
+// 播放模式寫入 NVS（重開機後還是同一個模式）
+static void play_mode_save() {
+    Preferences p;
+    if (p.begin("player", false)) { p.putUChar("pmode", (uint8_t)g_play_mode); p.end(); }
+}
+
 static void next_play_mode() {
     g_play_mode = (PlayMode)((g_play_mode + 1) % 3);
+    play_mode_save();
     Serial.printf("[模式] 切換為：%s\n", k_mode_names[g_play_mode]);
     g_notif_idx   = (int)g_play_mode;
     g_notif_until = millis() + MODE_NOTIF_MS;
@@ -1116,6 +1124,7 @@ static void lock_zero_angle() {
     }
 }
 
+
 // 處理模式按鈕計時器送來的結果（短按 / 長按 / 與 BOOT 一起長按）
 static void handle_btn2_evt() {
     const uint8_t evt = g_btn2_evt;
@@ -1135,9 +1144,11 @@ static void load_auto_rotate() {
     if (p.begin("player", true)) {
         g_auto_rotate = p.getBool("autorot", true);
         g_lock_angle  = p.getFloat("lockang", 0.0f);
+        const uint8_t m = p.getUChar("pmode", MODE_LOOP);      // 播放模式也一起讀回
+        g_play_mode = m < 3 ? (PlayMode)m : MODE_LOOP;
         p.end();
     }
-    Serial.printf("[旋轉] 開機設定：%s\n", g_auto_rotate ? "自動旋轉" : "固定方向");
+    Serial.printf("[旋轉] 開機設定：%s  [模式] %s\n", g_auto_rotate ? "自動旋轉" : "固定方向", k_mode_names[g_play_mode]);
 }
 
 static BtnAction poll_buttons() {
@@ -1168,10 +1179,11 @@ static BtnAction poll_buttons() {
             Serial.printf("[亮度] %d%%\n", (int)g_bright_pct);
         }
         if (c == 'T') { g_touch_dump = !g_touch_dump; Serial.printf("[觸控] 原始資料 %s\n", g_touch_dump ? "開" : "關"); }
-        if (c == 'L') g_list_toggle = 1;                  // 'L'：開 / 關播放清單（同長按中間）
-        if (c == '<' || c == '>')                         // '<' / '>'：清單往上 / 往下捲一行
+        if (c == 'L') g_list_toggle = 1;                  // 'L'：開 / 關選單（同長按中間）
+        if (c == '<' || c == '>')                         // '<' / '>'：選單往上 / 往下捲一行
             __atomic_fetch_add(&g_list_scroll_px, c == '<' ? LIST_ROW_H : -LIST_ROW_H, __ATOMIC_SEQ_CST);
-        if (c == '.') g_list_tap = 1;                    // '.'：播清單正中間那一行（同點一下清單）
+        if (c == 'B' && g_list_open) menu_back();          // 'B'：選單回上一層（同短按 BOOT）
+        if (c == '.') g_list_tap = 1;                    // '.'：選正中間那一行（同點一下選單）
         if (c == 'n') return BTN_NEXT;   // 序列埠指令 'n'：下一個檔案（測試用）
         if (c == 'u') return BTN_USB;    // 序列埠指令 'u'：USB 隨身碟模式（同長按 BOOT）
     }
@@ -1196,8 +1208,8 @@ static BtnAction poll_buttons() {
         }
         bool longp = millis() - t_hold >= 3000;
         btn_wait_release();
-        if (!longp && g_list_open) {     // 清單開著：短按 BOOT = 退出清單（不換下一個）
-            list_set_open(false);
+        if (!longp && g_list_open) {     // 選單開著：短按 BOOT = 回上一層（第一層就關閉；不換下一個）
+            menu_back();
             return BTN_NONE;
         }
         return longp ? BTN_USB : BTN_NEXT;
@@ -1332,8 +1344,22 @@ static void player_reset_state() {
     take_player_cmd();
 }
 
+// =============================================================================
+// 保存播放狀態：重開機後回到上次的檔案、位置與暫停狀態
+//   （音量、亮度、畫面方向、播放模式各自改了就存，這裡只管「播到哪」）
+//   NVS "player"：lastfile = 檔案路徑、lastpos = 位置（毫秒）、paused = 是否暫停
+//   什麼時候存：換檔時、暫停 / 繼續時、跳轉後、播放中每 STATE_SAVE_MS 一次。
+//   突然斷電最多只差 STATE_SAVE_MS。
+// =============================================================================
+#define STATE_SAVE_MS 10000
+static int32_t g_resume_ms     = -1;     // 開機要接著播的位置（-1 = 沒有）；第一個檔案開始播時用掉
+static bool    g_resume_paused = false;
+static void state_save(const char *path, uint32_t pos_ms, bool paused);   // 定義在檔案清單之後
+
 static bool show_gif(const char *path) {
     player_reset_state();
+    bool pend_pause = false;               // 開機還原「暫停中」：先畫出第一幀再停
+    if (g_resume_ms >= 0) { pend_pause = g_resume_paused; g_resume_ms = -1; }
     if (!g_psram_buf[0] || !g_psram_buf[1]) {
         Serial.println("[GIF] 無 PSRAM 幀緩衝");
         return false;
@@ -1399,6 +1425,11 @@ static bool show_gif(const char *path) {
     uint32_t pause_t0 = 0, refresh_t = 0;
 
     while (!skipped) {
+        if (pend_pause && frame_num > 0) {
+            pend_pause = false;
+            g_paused = true;
+            pause_t0 = millis();
+        }
         // ── 10 秒後切下一張（單一播放模式不切換；暫停中不計時）──────────
         if (!g_paused && g_play_mode != MODE_SINGLE && millis() - slide_t >= SLIDE_MS) { skipped = true; break; }
 
@@ -1421,6 +1452,7 @@ static bool show_gif(const char *path) {
             if (g_paused) pause_t0 = millis();
             else          slide_t += millis() - pause_t0;      // 暫停的時間不算進這張的播放時間
             Serial.printf("[播放] %s\n", g_paused ? "暫停" : "繼續");
+            state_save(path, 0, g_paused);
         }
         if (cmd.skip) {
             g_go_prev = cmd.skip < 0;
@@ -1606,6 +1638,13 @@ static bool show_mjpeg(const char *path) {
     const uint32_t frames_all = st->frames_all ? st->frames_all : st->frames_total;
     g_dur_ms   = (uint32_t)((uint64_t)frames_all * st->us_per_frame / 1000);
     g_seekable = frames_all > 0;
+    bool resume_step = false;
+    if (g_resume_ms >= 0) {                // 開機還原：跳到上次的位置；上次暫停就顯示那一幀後停住
+        if (g_resume_ms >= 1000 && g_seekable && (uint32_t)g_resume_ms < g_dur_ms) g_cmd_seek_ms = g_resume_ms;
+        g_paused = g_resume_paused;
+        resume_step = g_paused;
+        g_resume_ms = -1;
+    }
     Serial.printf("[AVI] %s  %dx%d  %.2f fps  %u 幀（%u:%02u）  %.1f MB\n", path, st->width, st->height,
                   fps_nominal, (unsigned)frames_all, (unsigned)(g_dur_ms / 60000), (unsigned)(g_dur_ms / 1000 % 60),
                   st->br.file_size / 1048576.0);
@@ -1636,7 +1675,8 @@ static bool show_mjpeg(const char *path) {
     uint32_t fps_t = millis(), fps_n = 0, drop_n = 0;
     uint32_t p_dec = 0, p_wait_rd = 0, p_wait_fl = 0, bytes0 = st->bytes_read;
     uint32_t next_due = micros();
-    bool     step_one = false;      // 暫停中跳轉 / 拖曳預覽：顯示新位置的一幀，然後停住
+    bool     step_one = resume_step; // 暫停中跳轉 / 拖曳預覽：顯示新位置的一幀，然後停住
+    uint32_t save_t = millis();
     uint32_t refresh_t = 0;
     bool     scrub_prev = false;    // 拖曳預覽中（手指還在下方圓弧上）
     bool     scrub_moved = false;   // 這次拖曳有跳過去預覽
@@ -1662,6 +1702,7 @@ static bool show_mjpeg(const char *path) {
             char t[16];
             fmt_time(t, sizeof(t), g_pos_ms, g_dur_ms >= 3600000);
             Serial.printf("[播放] %s（%s）\n", g_paused ? "暫停" : "繼續", t);
+            state_save(path, g_pos_ms, g_paused);
         }
         int32_t seek_ms = cmd.seek_ms;
         // ── 拖曳進度條：手指還在滑時就跳過去顯示那一幀（不出聲），放開後從那裡繼續播 ──
@@ -1696,8 +1737,13 @@ static bool show_mjpeg(const char *path) {
             if (mjpeg_seek(st, au, k, loop_base_us, vf)) {
                 step_one = g_paused || scrubbing;
                 next_due = micros();
+                state_save(path, (uint32_t)seek_ms, g_paused);
             }
             g_ctl_show_until = millis() + CTL_SHOW_MS;
+        }
+        if (!g_paused && !scrubbing && millis() - save_t >= STATE_SAVE_MS) {   // 播放中定時記下位置
+            save_t = millis();
+            state_save(path, g_pos_ms, false);
         }
         if ((g_paused || scrubbing) && !step_one) {
             if (frame_num > 0) refresh_paused_frame(g_psram_buf[g_decode_idx ^ 1], refresh_t);
@@ -1813,6 +1859,7 @@ static bool has_ext(const char *name, const char *ext) {
 // 回傳 true = 使用者短按要切下一個
 static bool show_media(const char *path) {
     g_now_playing = path;
+    state_save(path, 0, false);
     if (has_ext(path, ".avi")) return show_mjpeg(path);
     return show_gif(path);
 }
@@ -1855,35 +1902,172 @@ static void scan_images() {
     Serial.printf("[%s] 共 %d 個 GIF、%d 個影片\n", storage_name(), n_gif, n_avi);
 }
 
+// 保存播放狀態（續）：要用到檔案清單，所以放在這裡
+static char    g_saved_path[PATH_LEN] = "";
+
+static void state_save(const char *path, uint32_t pos_ms, bool paused) {
+    if (g_resume_ms >= 0) return;          // 開機還原還沒套用：不要先把舊紀錄蓋掉
+    Preferences p;
+    if (!p.begin("player", false)) return;
+    if (path && strcmp(path, g_saved_path) != 0) {
+        p.putString("lastfile", path);
+        strlcpy(g_saved_path, path, sizeof(g_saved_path));
+    }
+    p.putUInt("lastpos", pos_ms);
+    p.putBool("paused", paused);
+    p.end();
+}
+
+// 開機：找回上次的檔案（回傳它的索引，找不到 = -1），位置與暫停狀態留給播放時套用
+static int state_restore() {
+    Preferences p;
+    if (!p.begin("player", true)) return -1;
+    char path[PATH_LEN] = "";
+    p.getString("lastfile", path, sizeof(path));
+    const uint32_t pos = p.getUInt("lastpos", 0);
+    const bool paused = p.getBool("paused", false);
+    p.end();
+    if (!path[0]) return -1;
+    for (int i = 0; i < g_img_count; i++) {
+        if (strcmp(g_img_paths[i], path) == 0) {
+            strlcpy(g_saved_path, path, sizeof(g_saved_path));
+            g_resume_ms = (int32_t)pos;
+            g_resume_paused = paused;
+            Serial.printf("[狀態] 接著上次播：%s（%u:%02u%s）\n", path, (unsigned)(pos / 60000),
+                          (unsigned)(pos / 1000 % 60), paused ? "，暫停中" : "");
+            return i;
+        }
+    }
+    Serial.printf("[狀態] 上次播的檔案不在了：%s\n", path);
+    return -1;
+}
+
 // =============================================================================
-// 播放清單（畫面與操作）
+// 選單（兩層）：長按中間開啟
+//   第一層：關閉選單、播放清單、播放模式、畫面方向
+//   第二層：檔案 / 三種播放模式 / 三種畫面方向；第一行都是「‹ 返回」
+//   操作：上下滑讓要選的那一行停在正中間的底色條，點畫面任何地方 = 選它
+//         短按 BOOT = 回上一層（第一層就關閉）；再長按中間 = 關閉；10 秒沒動作自動關閉
 // =============================================================================
+enum MenuPage { PG_MAIN = 0, PG_FILES, PG_MODE, PG_ROTATE };
+enum { MR_CLOSE = 0, MR_FILES, MR_MODE, MR_ROTATE, MR_N };           // 第一層的各行
+static int      g_menu_page   = PG_MAIN;
 static int      g_list_scroll = 0;        // 捲動位置（像素）：第 i 行在畫面中心時 = i × LIST_ROW_H
 static uint32_t g_list_until  = 0;
 static bool     g_list_dirty  = true;
-static int      g_list_drawn_idx = -1;
+static int      g_list_drawn_idx = -1;    // 畫的時候正在播哪一個（換檔了要重畫）
+
+static int menu_rows() {
+    switch (g_menu_page) {
+        case PG_FILES:  return 1 + g_img_count;
+        case PG_MODE:   return 1 + 3;
+        case PG_ROTATE: return 1 + 3;
+        default:        return MR_N;
+    }
+}
+
+// 畫面方向目前是哪一種：0 = 自動旋轉、1 = 固定方向、2 = 回到原點（固定在 0 度）
+static int rotate_state() {
+    if (g_auto_rotate) return 0;
+    return fabsf(g_lock_angle - (float)M_PI / 2.0f) < 0.001f ? 2 : 1;
+}
+
+// 第 i 行的文字（UTF-8）
+static int menu_row_text(int i, char *buf, int cap) {
+    static const char *const k_rot[] = { "自動旋轉", "固定目前方向", "回到原點" };
+    if (g_menu_page != PG_MAIN && i == 0) return snprintf(buf, cap, "‹ 返回");
+    switch (g_menu_page) {
+        case PG_FILES: {                          // 檔名：去掉開頭的 / 和副檔名；正在播的前面加「▶ 」
+            const char *name = g_img_paths[i - 1];
+            while (*name == '/') name++;
+            const char *dot = strrchr(name, '.');
+            const int len = dot && dot > name ? (int)(dot - name) : (int)strlen(name);
+            return snprintf(buf, cap, "%s%.*s", i - 1 == g_play_idx ? "▶ " : "", len, name);
+        }
+        case PG_MODE:
+            return snprintf(buf, cap, "%s %s", i - 1 == (int)g_play_mode ? "●" : "○", k_mode_names[i - 1]);
+        case PG_ROTATE:
+            return snprintf(buf, cap, "%s %s", i - 1 == rotate_state() ? "●" : "○", k_rot[i - 1]);
+        default:
+            switch (i) {
+                case MR_CLOSE:  return snprintf(buf, cap, "× 關閉選單");
+                case MR_FILES:  return snprintf(buf, cap, "播放清單 ›");
+                case MR_MODE:   return snprintf(buf, cap, "播放模式：%s ›", k_mode_names[g_play_mode]);
+                default:        return snprintf(buf, cap, "畫面方向：%s ›", g_auto_rotate ? "自動" : "固定");
+            }
+    }
+}
+
+static void menu_goto(int page, int row) {
+    g_menu_page   = page;
+    g_list_scroll = row * LIST_ROW_H;
+    g_list_dirty  = true;
+}
 
 static void list_set_open(bool open) {
     g_list_open = open;
     if (open) {
-        g_list_scroll = g_play_idx * LIST_ROW_H;
-        g_list_until  = millis() + LIST_IDLE_MS;
-        g_list_dirty  = true;
+        menu_goto(PG_MAIN, MR_FILES);
+        g_list_until = millis() + LIST_IDLE_MS;
     }
-    Serial.printf("[清單] %s\n", open ? "開啟" : "關閉");
+    Serial.printf("[選單] %s\n", open ? "開啟" : "關閉");
 }
 
-// 主程式呼叫：處理觸控 / 序列埠送來的清單操作。回傳 true = 選了檔案（g_jump_to 已設定）
+// 回上一層（第一層就關閉）
+static void menu_back() {
+    if (g_menu_page == PG_MAIN) { list_set_open(false); return; }
+    static const int k_row[] = { MR_FILES, MR_FILES, MR_MODE, MR_ROTATE };
+    menu_goto(PG_MAIN, k_row[g_menu_page]);
+    g_list_until = millis() + LIST_IDLE_MS;
+    Serial.println("[選單] 回到第一層");
+}
+
+// 選了正中間那一行。回傳 true = 選了檔案（g_jump_to 已設定）
+static bool menu_select(int i) {
+    char t[PATH_LEN + 16];
+    menu_row_text(i, t, sizeof(t));
+    Serial.printf("[選單] 選了：%s\n", t);
+    if (g_menu_page != PG_MAIN && i == 0) { menu_back(); return false; }
+    switch (g_menu_page) {
+        case PG_MAIN:
+            if (i == MR_CLOSE)       list_set_open(false);
+            else if (i == MR_FILES)  menu_goto(PG_FILES, 1 + (g_play_idx >= 0 && g_play_idx < g_img_count ? g_play_idx : 0));
+            else if (i == MR_MODE)   menu_goto(PG_MODE, 1 + (int)g_play_mode);
+            else if (i == MR_ROTATE) menu_goto(PG_ROTATE, 1 + rotate_state());
+            return false;
+        case PG_FILES:
+            list_set_open(false);
+            g_jump_to = i - 1;
+            return true;
+        case PG_MODE:
+            g_play_mode = (PlayMode)(i - 1);
+            play_mode_save();
+            Serial.printf("[模式] 切換為：%s\n", k_mode_names[g_play_mode]);
+            menu_back();
+            return false;
+        case PG_ROTATE:
+            if (i == 1 && !g_auto_rotate) toggle_auto_rotate();
+            else if (i == 2 && rotate_state() != 1) {
+                if (!g_auto_rotate) g_auto_rotate = true;   // 從「回到原點」改成固定目前方向：先回到自動再鎖住
+                toggle_auto_rotate();
+            } else if (i == 3) lock_zero_angle();
+            menu_back();
+            return false;
+    }
+    return false;
+}
+
+// 主程式呼叫：處理觸控 / 序列埠送來的選單操作。回傳 true = 選了檔案（g_jump_to 已設定）
 static bool list_poll() {
-    if (__atomic_exchange_n(&g_list_toggle, 0, __ATOMIC_SEQ_CST)) list_set_open(!g_list_open && g_img_count > 0);
+    if (__atomic_exchange_n(&g_list_toggle, 0, __ATOMIC_SEQ_CST)) list_set_open(!g_list_open);
     const int32_t d = __atomic_exchange_n(&g_list_scroll_px, 0, __ATOMIC_SEQ_CST);
     const int32_t tap = __atomic_exchange_n(&g_list_tap, 0, __ATOMIC_SEQ_CST);
     const int32_t rel = __atomic_exchange_n(&g_list_release, 0, __ATOMIC_SEQ_CST);
     if (!g_list_open) return false;
     const uint32_t now = millis();
     if (d) {
-        g_list_scroll -= d;                       // 手指往上（d < 0）→ 內容往上 → 看到後面的檔案
-        const int maxs = (g_img_count - 1) * LIST_ROW_H;
+        g_list_scroll -= d;                       // 手指往上（d < 0）→ 內容往上 → 看到後面的行
+        const int maxs = (menu_rows() - 1) * LIST_ROW_H;
         if (g_list_scroll < 0) g_list_scroll = 0;
         if (g_list_scroll > maxs) g_list_scroll = maxs;
         g_list_dirty = true;
@@ -1894,17 +2078,12 @@ static bool list_poll() {
         if (snapped != g_list_scroll) { g_list_scroll = snapped; g_list_dirty = true; }
         g_list_until = now + LIST_IDLE_MS;
     }
-    if (tap) {                                    // 點一下（任何地方）= 播正中間那一行
+    if (tap) {                                    // 點一下（任何地方）= 選正中間那一行
         const int i = g_list_scroll / LIST_ROW_H;
-        if (i >= 0 && i < g_img_count) {
-            Serial.printf("[清單] 選了第 %d 個：%s\n", i, g_img_paths[i]);
-            list_set_open(false);
-            g_jump_to = i;
-            return true;
-        }
+        if (i >= 0 && i < menu_rows() && menu_select(i)) return true;
     }
-    if (g_list_drawn_idx != g_play_idx) g_list_dirty = true;   // 換檔了：重畫底色
-    if ((int32_t)(now - g_list_until) >= 0) list_set_open(false);
+    if (g_list_drawn_idx != g_play_idx) g_list_dirty = true;   // 換檔了：重畫「▶」
+    if (g_list_open && (int32_t)(now - g_list_until) >= 0) list_set_open(false);
     return false;
 }
 
@@ -1940,25 +2119,18 @@ static void list_render() {
         ListRect &r = g_list_rects[nrects++];
         r.x0 = 10; r.y0 = (int16_t)y0; r.w = LIST_D - 20; r.h = (int16_t)(y1 - y0);
     }
-    for (int i = 0; i < g_img_count; i++) {
+    const int nrows = menu_rows();
+    for (int i = 0; i < nrows; i++) {
         const int yc = i * LIST_ROW_H - g_list_scroll;    // 這一行中心（相對圓心）
         if (abs(yc) > LIST_R - 12) continue;
         const int edge = abs(yc) + LIST_ROW_H / 2 - 6;    // 這一行離圓心最遠的地方
         const int halfw = edge < LIST_TEXT_R ? (int)sqrtf((float)(LIST_TEXT_R * LIST_TEXT_R - edge * edge)) : 0;
         if (halfw < 30) continue;
-        // 顯示名稱：去掉開頭的 / 和副檔名
-        const char *name = g_img_paths[i];
-        while (*name == '/') name++;
-        const char *dot = strrchr(name, '.');
-        const int len = dot && dot > name ? (int)(dot - name) : (int)strlen(name);
         const int cy = LIST_R + yc;
         const int by = cy + 7;                            // 基線（中日文字的筆畫大約在基線上方 14 像素內）
-        char buf[PATH_LEN + 8];                           // 正在播的檔案前面加「▶ 」
-        int blen = 0;
-        if (i == g_play_idx) { memcpy(buf, "\xE2\x96\xB6 ", 4); blen = 4; }
-        memcpy(buf + blen, name, len);
-        blen += len;
-        buf[blen] = 0;
+        char buf[PATH_LEN + 16];
+        int blen = menu_row_text(i, buf, sizeof(buf));
+        if (blen >= (int)sizeof(buf)) blen = (int)sizeof(buf) - 1;
         // 正中間那一行（選中的）字最亮，其他行暗一點
         const int tw = lfont_draw_centered(m, LIST_D, LIST_D, LIST_R, by, buf, blen, 2 * halfw,
                                            abs(yc) < LIST_ROW_H / 2 ? 15 : 9);
@@ -2390,6 +2562,12 @@ void loop() {
     }
 
     static int idx = 0;
+    static bool restored = false;
+    if (!restored) {                   // 開機第一次：回到上次播的檔案
+        restored = true;
+        const int r = state_restore();
+        if (r >= 0) idx = r;
+    }
     if (idx >= g_img_count) idx = 0;   // 重新掃描後檔案數可能變少
     g_play_idx = idx;
     bool user_skip = show_media(g_img_paths[idx]);
