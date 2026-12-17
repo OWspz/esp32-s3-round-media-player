@@ -1,6 +1,6 @@
 @echo off
-rem Drop video files onto this file to convert them to round 360x360 MJPEG AVI videos with sound (play from SD card).
-rem Usage: select video files in Explorer and drop them onto this file. See README.md.
+rem Drop video files, or a GIF/image together with music, onto this file to convert to round 360x360 MJPEG AVI videos (play from SD card).
+rem Usage: select video(s), or select GIF/image + audio file(s) together in Explorer and drop them onto this file. See README.md.
 rem Keep this file ASCII-only and free of "if ( ... )" blocks: a dropped path that
 rem contains parentheses but no spaces arrives unquoted and would break such a block.
 chcp 65001 >nul

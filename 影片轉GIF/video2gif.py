@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 # =============================================================================
-# video2gif.py — 影片 → 圓形 GIF / MJPEG AVI（給 Waveshare ESP32-S3-Touch-LCD-1.85 圓形螢幕）
+# video2gif.py — 影片 / GIF / 圖片 → 圓形 GIF / MJPEG AVI（給 Waveshare ESP32-S3-Touch-LCD-1.85 圓形螢幕）
 #
-#   1. 從影片中央裁出正方形（可用 --zoom / --offset-x / --offset-y 調整取景）
+#   1. 從畫面中央裁出正方形（可用 --zoom / --offset-x / --offset-y 調整取景）
 #      或用 --wide 把兩側也擠進來（全景模式，見 wide_geometry / write_wide_maps）
 #   2. 縮放到 360×360（= 螢幕解析度，裝置端不必再縮放，解碼最快）
 #   3. 圓形以外填純黑（圓形螢幕本來就看不到，純黑讓檔案更小、解碼更快）
 #   4a. GIF：兩段式調色盤（palettegen + paletteuse），只記錄每幀有變化的區域
 #   4b. AVI：MJPEG 全彩（--format avi），裝置從 SD 卡邊讀邊播，長度不受限制
 #       有聲音時一起轉成 PCM 16-bit 單聲道（預設 32kHz），裝置以聲音為時鐘同步畫面
+#       也可把 GIF 或靜態圖片與音樂整合成有聲 AVI 影片（一起拖曳或使用 --audio）
 #
 # 用法：
 #   python video2gif.py 影片.mp4                       # GIF，預設 25fps、全長
 #   python video2gif.py 影片.mp4 --format avi          # MJPEG 影片（適合長片）
+#   python video2gif.py 動畫.gif 音樂.mp3 --format avi  # GIF + 音樂合成 MJPEG 影片
+#   python video2gif.py 圖片.jpg --format avi -a 音樂.mp3 # 圖片 + 音樂合成 MJPEG 影片
 #   python video2gif.py 影片.mp4 -s 12 -t 8             # 從第 12 秒開始取 8 秒
 #   python video2gif.py 影片.mp4 --fps 20 --zoom 1.3    # 放大 1.3 倍取景
 #   python video2gif.py 影片.mp4 --fisheye 120          # 魚眼效果（中間凸出、邊緣壓縮）
 #   python video2gif.py 影片.mp4 --wide 100             # 全景：把兩側被裁掉的畫面也擠進圓裡
 #   python video2gif.py a.mp4 b.mov c.webm              # 一次轉多個
-#   也可以直接把影片拖到「拖曳影片到這裡.bat」或「拖曳影片到這裡（MJPEG影片）.bat」上
+#   也可以直接把影片（或 GIF / 圖片 + 音樂）拖到批次檔上
 #
 # 需要 ffmpeg：系統 PATH 裡的 ffmpeg，或 `pip install imageio-ffmpeg`
 # =============================================================================
@@ -38,6 +41,49 @@ DEVICE_SLIDE_S = 10.0      # 循環 / 隨機模式下每個 GIF 播 10 秒就換
 DEVICE_FPS_HINT = 33       # 360×360 解碼約 20–35ms/幀，超過約 30fps 可能跟不上
 AVI_MAX_FRAME_KB = 256     # 裝置端單幀 JPEG 上限（超過會被跳過）
 AVI_MAX_MBPS = 1.5         # 建議資料量上限（SD 1-bit 讀取 + 解碼的保守估計）
+STATIC_DEFAULT_S = 10.0    # 靜態圖片沒有音樂也沒指定長度時的預設秒數
+
+AUDIO_EXTS = {
+    ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg",
+    ".opus", ".wma", ".aiff", ".aif", ".ac3", ".amr",
+}
+IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".jfif",
+}
+
+
+def is_image_file(path):
+    return os.path.splitext(path)[1].lower() in IMAGE_EXTS
+
+
+def is_gif_file(path):
+    return os.path.splitext(path)[1].lower() == ".gif"
+
+
+def is_audio_file(ffmpeg, path):
+    """判斷是否為純音訊檔（副檔名優先，避免把含專輯封面的 MP3 誤判成影片）"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in AUDIO_EXTS:
+        return True
+    if ext in IMAGE_EXTS or ext == ".gif":
+        return False
+    r = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    has_aud = False
+    has_vid = False
+    for line in r.stderr.splitlines():
+        if "Audio:" in line:
+            has_aud = True
+        if "Video:" in line and "attached pic" not in line.lower():
+            has_vid = True
+    return has_aud and not has_vid
+
+
+def _clean_path(text):
+    t = text.strip().lstrip("\ufeff").strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ('"', "'"):
+        t = t[1:-1].strip()
+    return t
 
 
 def find_ffmpeg():
@@ -296,14 +342,15 @@ def build_filter(a):
     else:
         size = f"scale={S}:{S}:flags=lanczos,setsar=1"
     head = (f"[0:v]setpts=PTS/{a.speed},fps={a.fps},{crop},"
-            f"{size},format=rgba[v];")
+            f"{size},format=rgba,premultiply=inplace=1[v];")
     if a.format == "avi":
         f = head + "[v][1:v]overlay=0:0:shortest=1,format=yuvj420p[out]"
         if a._audio:
+            audio_idx = getattr(a, "_audio_idx", 0)
             chain = atempo_chain(a.speed) + [
                 f"aresample={a.audio_rate}",
                 "aformat=sample_fmts=s16:channel_layouts=mono"]
-            f += ";[0:a:0]" + ",".join(chain) + "[aout]"
+            f += f";[{audio_idx}:a:0]" + ",".join(chain) + "[aout]"
         return f
     dither = "bayer:bayer_scale=4" if a.dither == "bayer" else a.dither
     return (
@@ -314,33 +361,71 @@ def build_filter(a):
     )
 
 
-def convert(ffmpeg, src, a, mask_png):
+def _output_path(src, audio_src, a, job_count, audio_dir_preferred=False):
     ext = "." + a.format
-    out = a.output if (a.output and len(a.inputs) == 1) else os.path.splitext(src)[0] + ext
+    if a.output and job_count == 1:
+        return a.output
+    if audio_src:
+        base_dir = os.path.dirname(audio_src if audio_dir_preferred else src)
+        v_stem = os.path.splitext(os.path.basename(src))[0]
+        a_stem = os.path.splitext(os.path.basename(audio_src))[0]
+        stem = v_stem if v_stem.lower() == a_stem.lower() else f"{v_stem}_{a_stem}"
+        return os.path.join(base_dir, stem + ext)
+    out = os.path.splitext(src)[0] + ext
     if os.path.abspath(out) == os.path.abspath(src):
         out = os.path.splitext(src)[0] + "_round" + ext
+    return out
+
+
+def convert(ffmpeg, src, a, mask_png, audio_src=None, job_count=1, audio_dir_preferred=False):
+    out = _output_path(src, audio_src, a, job_count, audio_dir_preferred)
+    is_img = is_image_file(src)
+    is_gif = is_gif_file(src)
+    has_ext_audio = bool(audio_src) and a.format == "avi" and not a.no_audio
+    label = (f"{os.path.basename(src)} ＋ {os.path.basename(audio_src)}"
+             if has_ext_audio else os.path.basename(src))
 
     if a.start:
-        dur = probe_duration(ffmpeg, src)
-        if dur is not None and a.start >= dur:
-            print(f"\n▶ {os.path.basename(src)}")
-            print(f"  ✗ 起始時間 {a.start:g} 秒超過影片長度（{dur:.1f} 秒），略過")
-            return False
+        dur_target = audio_src if has_ext_audio else (None if is_img else src)
+        if dur_target:
+            dur = probe_duration(ffmpeg, dur_target)
+            if dur is not None and a.start >= dur:
+                kind = "音樂" if has_ext_audio else "影片"
+                print(f"\n▶ {label}")
+                print(f"  ✗ 起始時間 {a.start:g} 秒超過{kind}長度（{dur:.1f} 秒），略過")
+                return False
+
+    eff_duration = a.duration
+    static_note = ""
+    if is_img and not has_ext_audio and eff_duration <= 0:
+        eff_duration = STATIC_DEFAULT_S
+        static_note = f"  （靜態圖片沒有音樂也沒有指定長度，預設產生 {eff_duration:g} 秒）"
+
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-stats", "-y"]
-    if a.start:
-        cmd += ["-ss", str(a.start)]
-    if a.duration:
-        cmd += ["-t", str(a.duration)]
-    a._audio = a.format == "avi" and not a.no_audio and has_audio(ffmpeg, src)
-    cmd += ["-i", src, "-loop", "1", "-i", mask_png]
+    if is_img:
+        cmd += ["-loop", "1"]
+        if not has_ext_audio:
+            cmd += ["-t", str(eff_duration)]
+        cmd += ["-i", src]
+    elif has_ext_audio:
+        # GIF 或影片搭配外部音樂時，畫面循環播放直到音樂結束
+        cmd += ["-stream_loop", "-1", "-i", src]
+    else:
+        if a.start:
+            cmd += ["-ss", str(a.start)]
+        if eff_duration:
+            cmd += ["-t", str(eff_duration)]
+        cmd += ["-i", src]
 
-    # 全景模式：依這支影片的長寬比產生對照表
+    cmd += ["-loop", "1", "-i", mask_png]
+
+    # 全景模式：依這支畫面的長寬比產生對照表
     a._wide = None
     wide_note = ""
     if a.wide > 0:
         sz = probe_size(ffmpeg, src)
         if not sz:
-            wide_note = "  （讀不到影片尺寸，這支改用一般取景：只取中央）"
+            wide_note = "  （讀不到畫面尺寸，這支改用一般取景：只取中央）"
         else:
             side = "寬度" if sz[0] >= sz[1] else "高度"
             a._wide = wide_geometry(sz[0], sz[1], a)
@@ -349,11 +434,25 @@ def convert(ffmpeg, src, a, mask_png):
                 ymap = os.path.join(os.path.dirname(mask_png), "ymap.pgm")
                 write_wide_maps(a._wide, a.wrap, xmap, ymap)
                 cmd += ["-i", xmap, "-i", ymap]
-                wide_note = f"  全景：顯示影片{side}的 {min(a.wide, 100):.0f}%（一般取景是 {base_percent(*sz):.0f}%）"
+                wide_note = f"  全景：顯示畫面{side}的 {min(a.wide, 100):.0f}%（一般取景是 {base_percent(*sz):.0f}%）"
             elif base_percent(*sz) <= 98:
                 wide_note = (f"  （--wide {a.wide:g} 沒有比一般取景的 {base_percent(*sz):.0f}% 大，"
                              "這支用一般取景：只取中央）")
     a._wide_note = wide_note
+
+    if has_ext_audio:
+        a._audio = True
+        a._audio_idx = 4 if a._wide else 2
+        if a.start:
+            cmd += ["-ss", str(a.start)]
+        if eff_duration:
+            cmd += ["-t", str(eff_duration)]
+        cmd += ["-i", audio_src]
+    else:
+        a._audio = (a.format == "avi" and not a.no_audio
+                    and not is_img and not is_gif and has_audio(ffmpeg, src))
+        a._audio_idx = 0
+
     cmd += ["-filter_complex", build_filter(a), "-map", "[out]"]
     if a.format == "avi":
         cmd += ["-c:v", "mjpeg", "-q:v", str(a.quality)]
@@ -365,7 +464,9 @@ def convert(ffmpeg, src, a, mask_png):
     else:
         cmd += ["-loop", "0", out]
 
-    print(f"\n▶ {os.path.basename(src)}  →  {os.path.basename(out)}")
+    print(f"\n▶ {label}  →  {os.path.basename(out)}")
+    if static_note:
+        print(static_note)
     if a._wide_note:
         print(a._wide_note)
     r = subprocess.run(cmd)
@@ -422,24 +523,148 @@ def _ask_float(prompt, default, lo, hi):
         print(f"  請輸入 {lo:g}–{hi:g} 的數字，或直接按 Enter 用預設值")
 
 
-def ask_options(a, ffmpeg):
+def _ask_file(prompt, allow_empty=False, check=None):
+    while True:
+        try:
+            raw = input(prompt)
+        except EOFError:
+            print()
+            return None
+        path = _clean_path(raw)
+        if not path:
+            if allow_empty:
+                return None
+            print("  請輸入檔案路徑，或把檔案拖進這個視窗再按 Enter")
+            continue
+        if not os.path.isfile(path):
+            print(f"  找不到檔案：{path}")
+            continue
+        if check:
+            err = check(path)
+            if err:
+                print(f"  {err}")
+                continue
+        return path
+
+
+def resolve_jobs(ffmpeg, a, p):
+    """將輸入檔整理成 [(visual_path, audio_path_or_None), ...]，並回傳 (jobs, audio_dir_preferred)"""
+    if a.format == "gif":
+        if a.audio:
+            p.error("GIF 格式不支援聲音，請改用 --format avi（或拖到「拖曳影片到這裡（MJPEG影片）.bat」）")
+        audio_only = [f for f in a.inputs if is_audio_file(ffmpeg, f)]
+        if audio_only:
+            print("GIF 動畫不支援聲音。要把 GIF / 圖片和音樂整合成影片，請拖到「拖曳影片到這裡（MJPEG影片）.bat」"
+                  "（或加上 --format avi）。")
+            return None, False
+        return [(f, None) for f in a.inputs], False
+
+    visuals, audios = [], []
+    for f in a.inputs:
+        if is_audio_file(ffmpeg, f):
+            audios.append(f)
+        else:
+            visuals.append(f)
+
+    if a.audio:
+        if a.no_audio:
+            p.error("同時指定了 --audio 與 --no-audio")
+        if not os.path.isfile(a.audio):
+            print(f"找不到音樂檔：{a.audio}")
+            return None, False
+        if not has_audio(ffmpeg, a.audio):
+            print(f"檔案裡沒有音軌：{a.audio}")
+            return None, False
+        if audios:
+            print("已用 --audio 指定音樂檔，請不要同時在輸入檔裡再放其他音樂檔。")
+            return None, False
+        if not visuals:
+            if a.ask:
+                v = _ask_file("畫面檔（把 GIF / 圖片 / 影片拖進這個視窗再按 Enter）：",
+                              allow_empty=False,
+                              check=lambda x: "這是純音樂檔，請選 GIF、圖片或影片" if is_audio_file(ffmpeg, x) else None)
+                if not v:
+                    return None, False
+                visuals = [v]
+            else:
+                print("沒有收到畫面檔（GIF、圖片或影片）。")
+                return None, False
+        return [(v, a.audio) for v in visuals], False
+
+    if not audios:
+        return [(v, None) for v in visuals], False
+
+    if a.no_audio:
+        p.error("同時提供了音樂檔與 --no-audio")
+
+    if not visuals:
+        if a.ask:
+            print(f"收到 {len(audios)} 個音樂檔，還需要一個畫面檔（GIF、圖片或影片）。")
+            v = _ask_file("畫面檔（把 GIF / 圖片拖進這個視窗再按 Enter）：",
+                          allow_empty=False,
+                          check=lambda x: "這是純音樂檔，請選 GIF、圖片或影片" if is_audio_file(ffmpeg, x) else None)
+            if not v:
+                return None, False
+            return [(v, au) for au in audios], True
+        print("只收到音樂檔，請同時提供 GIF、圖片或影片檔"
+              "（在檔案總管裡把 GIF/圖片 和音樂一起選取後拖到批次檔上）。")
+        return None, False
+
+    if len(audios) == 1:
+        return [(v, audios[0]) for v in visuals], False
+    if len(visuals) == 1:
+        return [(visuals[0], au) for au in audios], True
+
+    print(f"一次收到 {len(visuals)} 個畫面檔和 {len(audios)} 個音樂檔，不知道怎麼配對。\n"
+          "請用「1 個畫面 + 1 或多個音樂」或「多個畫面 + 1 個音樂」。")
+    return None, False
+
+
+def ask_options(a, ffmpeg, jobs):
     print("── 設定（直接按 Enter = 使用括號裡的預設值）──")
-    # 全景：先看第一支影片的尺寸，用「顯示寬度的百分之幾」來問
-    sz = probe_size(ffmpeg, a.inputs[0]) if a.inputs and os.path.isfile(a.inputs[0]) else None
+    first_visual, first_audio = jobs[0]
+
+    # AVI 模式下，若輸入是 GIF / 圖片（或沒有聲音的影片）且尚未指定音樂，讓使用者選擇要不要加配樂
+    if (a.format == "avi" and not a.no_audio and not first_audio
+            and (is_image_file(first_visual) or is_gif_file(first_visual)
+                 or not has_audio(ffmpeg, first_visual))):
+        au = _ask_file("配樂檔（把音樂檔拖進這個視窗再按 Enter；直接按 Enter = 不要聲音）：",
+                       allow_empty=True,
+                       check=lambda x: None if has_audio(ffmpeg, x) else "這個檔案裡沒有音軌，請選音樂檔")
+        if au:
+            jobs[:] = [(v, au) for v, _ in jobs]
+            first_audio = au
+
+    has_ext_audio = bool(first_audio) and a.format == "avi" and not a.no_audio
+    if has_ext_audio:
+        if len(jobs) == 1:
+            print(f"合成：{os.path.basename(first_visual)} ＋ {os.path.basename(first_audio)}")
+        else:
+            print(f"共 {len(jobs)} 組畫面＋音樂合成")
+
+    # 全景：先看第一個畫面的尺寸，用「顯示寬度的百分之幾」來問
+    sz = probe_size(ffmpeg, first_visual) if os.path.isfile(first_visual) else None
     if sz and base_percent(*sz) <= 98:
         side = "寬度" if sz[0] >= sz[1] else "高度"
         base = base_percent(*sz)
         cur = max(a.wide, base)
-        print(f"這支影片是 {sz[0]}×{sz[1]}。圓形螢幕只取中間的正方形時，只看得到影片{side}的 {base:.0f}%。")
+        print(f"這個畫面是 {sz[0]}×{sz[1]}。圓形螢幕只取中間的正方形時，只看得到畫面{side}的 {base:.0f}%。")
         a.wide = _ask_float(f"要顯示{side}的百分之幾？{base:.0f} = 只取中間（原本的做法），"
                             f"100 = 整個{side}都擠進圓裡（{cur:.0f}）：", cur, 0, 100)
         if a.wide <= base + 0.5:
             a.wide = 0                     # 維持原本的做法（不用全景）
-        elif len(a.inputs) > 1:
-            print("  （有多支影片時，每支都用這個百分比，依各自的長寬比換算）")
+        elif len(jobs) > 1:
+            print("  （有多個檔案時，每支都用這個百分比，依各自的長寬比換算）")
     a.fisheye  = _ask_float(f"魚眼角度 0=不用，建議 80–150（{a.fisheye:g}）：", a.fisheye, 0, 170)
-    a.start    = _ask_float(f"從第幾秒開始（{a.start:g}）：", a.start, 0, 1e9)
-    a.duration = _ask_float(f"取幾秒，0 = 到結尾（{a.duration:g}）：", a.duration, 0, 1e9)
+    if has_ext_audio:
+        a.start    = _ask_float(f"音樂從第幾秒開始（{a.start:g}）：", a.start, 0, 1e9)
+        a.duration = _ask_float(f"取幾秒，0 = 到音樂結尾（{a.duration:g}）：", a.duration, 0, 1e9)
+    elif is_image_file(first_visual):
+        default_dur = a.duration if a.duration > 0 else STATIC_DEFAULT_S
+        a.duration = _ask_float(f"靜態圖片要產生幾秒（{default_dur:g}）：", default_dur, 0.1, 1e9)
+    else:
+        a.start    = _ask_float(f"從第幾秒開始（{a.start:g}）：", a.start, 0, 1e9)
+        a.duration = _ask_float(f"取幾秒，0 = 到結尾（{a.duration:g}）：", a.duration, 0, 1e9)
     a.zoom     = _ask_float(f"取景放大，1 = 不放大（{a.zoom:g}）：", a.zoom, 1, 10)
 
 
@@ -451,12 +676,14 @@ def main():
         except Exception:
             pass
     p = argparse.ArgumentParser(
-        description="影片 → 360×360 圓形 GIF / MJPEG AVI（ESP32-S3-Touch-LCD-1.85）",
+        description="影片 / GIF / 圖片 → 360×360 圓形 GIF / MJPEG AVI（ESP32-S3-Touch-LCD-1.85）",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("inputs", nargs="*", help="影片檔（可多個）")
+    p.add_argument("inputs", nargs="*", help="影片、GIF 或圖片檔（AVI 模式也可連同音樂檔一起拖進來）")
     p.add_argument("-f", "--format", default="gif", choices=["gif", "avi"],
                    help="gif = 動畫（短片，可放內建 Flash）；avi = MJPEG 全彩影片（長片，放 SD 卡）")
-    p.add_argument("-o", "--output", help="輸出檔名（只有一個輸入時有效；預設與影片同名）")
+    p.add_argument("-o", "--output", help="輸出檔名（只有一個輸出時有效；預設與原檔同名）")
+    p.add_argument("-a", "--audio",
+                   help="只對 AVI：外掛音樂檔，可把 GIF、圖片或影片與音樂整合成有聲影片")
     p.add_argument("-q", "--quality", type=int, default=5,
                    help="AVI 的 JPEG 品質 2–31（數字越小畫質越好、檔案越大）")
     p.add_argument("--no-audio", action="store_true", help="AVI 不要聲音")
@@ -491,14 +718,15 @@ def main():
     a = p.parse_args()
 
     if not a.inputs:
-        # 沒有給影片：多半是直接按兩下批次檔，而不是把影片拖上去
-        print("沒有收到影片檔。\n"
+        # 沒有給檔案：多半是直接按兩下批次檔，而不是把檔案拖上去
+        print("沒有收到檔案。\n"
               "\n"
-              "用法：在檔案總管選好影片（可以一次選好幾個），用滑鼠拖到批次檔的圖示上再放開。\n"
+              "用法：在檔案總管選好檔案，用滑鼠拖到批次檔的圖示上再放開。\n"
               "  拖曳影片到這裡.bat              → 轉成 GIF 動畫（沒有聲音，適合 10 秒以內的短片）\n"
               "  拖曳影片到這裡（MJPEG影片）.bat → 轉成 AVI 影片（有聲音，長度不限，放 SD 卡播放）\n"
+              "                                    也可以把「GIF 或圖片 + 音樂檔」一起選取拖上去合成影片！\n"
               "\n"
-              "轉好的檔案會放在原影片旁邊，檔名相同、副檔名是 .gif 或 .avi。\n"
+              "轉好的檔案會放在原檔案旁邊，副檔名是 .gif 或 .avi。\n"
               "詳細說明見同資料夾的 README.md；全部參數請執行：python video2gif.py --help")
         return 2
 
@@ -515,8 +743,12 @@ def main():
             print(f"找不到檔案：{f}")
         return 2
 
+    jobs, audio_dir_preferred = resolve_jobs(ffmpeg, a, p)
+    if not jobs:
+        return 2
+
     if a.ask:
-        ask_options(a, ffmpeg)
+        ask_options(a, ffmpeg, jobs)
 
     if a.zoom < 1.0:
         p.error("--zoom 不能小於 1")
@@ -540,11 +772,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         mask = os.path.join(tmp, "mask.png")
         write_mask_png(mask, a.size)
-        ok = sum(convert(ffmpeg, f, a, mask) for f in a.inputs)
+        ok = sum(
+            convert(ffmpeg, v, a, mask, audio_src=au,
+                    job_count=len(jobs), audio_dir_preferred=audio_dir_preferred)
+            for v, au in jobs
+        )
 
-    print(f"\n完成 {ok}/{len(a.inputs)} 個。複製到裝置：把檔案放到 SD 卡根目錄"
+    print(f"\n完成 {ok}/{len(jobs)} 個。複製到裝置：把檔案放到 SD 卡根目錄"
           "（或長按 BOOT 3 秒進入 USB 隨身碟模式傳檔）。")
-    return 0 if ok == len(a.inputs) else 1
+    return 0 if ok == len(jobs) else 1
 
 
 if __name__ == "__main__":

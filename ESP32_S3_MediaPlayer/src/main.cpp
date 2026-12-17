@@ -21,6 +21,13 @@
 #include "list_font.h"            // 播放清單顯示檔名用的點陣字型（內建在韌體裡）
 #include "touch_input.h"
 #include "sd_update.h"
+#ifndef PROJECT_SWITCH
+#define PROJECT_SWITCH 1          // 專案切換（只在本機版；公開版由發布工具拿掉）
+#endif
+#if PROJECT_SWITCH
+#define DUAL_APP_SELF "player"
+#include "dual_app.h"             // 與ESP32電子姬共存：兩鍵按住 5 秒切換（見 dual_app.h）
+#endif
 #include <AnimatedGIF.h>
 #include <JPEGDEC.h>
 #include <new>
@@ -618,7 +625,11 @@ static void volume_touch_start() {
     Serial.printf("[音量] %d%%  [亮度] %d%%（觸控%s）\n", (int)g_volume_pct, (int)g_bright_pct,
                   g_touch_seen ? "可用" : "尚未回應");
     Serial.println("[操作] 點畫面中間 = 暫停 / 繼續；點左 / 右 = 倒退 / 快轉 10 秒（GIF：上一個 / 下一個）；"
+#if PROJECT_SWITCH
+                   "長按中間 = 選單（播放清單、模式、畫面方向、切換專案）；"
+#else
                    "長按中間 = 選單（播放清單、模式、畫面方向）；"
+#endif
                    "沿下緣左右滑 = 拖曳進度；右緣上下滑 = 音量；左緣上下滑 = 亮度");
     Serial.printf("[清單] 內建字型：%s（%u 字，字級 %u）\n", lfont_init() ? "OK" : "讀不到",
                   (unsigned)g_lfont.n, (unsigned)g_lfont.px);
@@ -1025,11 +1036,68 @@ static void boot_fixup_soft_reset();
 #define BTN2_COMBO_MS 300      // 模式按鈕按住期間，BOOT 也按著超過這麼久 = 組合鍵
 #define BTN2_EVT_SHORT 1
 #define BTN2_EVT_LONG  2
+#if PROJECT_SWITCH
+#define BTN2_EVT_COMBO 3       // 模式按鈕 + BOOT 一起長按（放開時才算，未滿 5 秒）
+#define BTN2_EVT_SWITCH 4      // 模式按鈕 + BOOT 一起按滿 DUAL_APP_HOLD_MS → 切換到ESP32電子姬
+#else
 #define BTN2_EVT_COMBO 3       // 模式按鈕 + BOOT 一起長按
+#endif
 static volatile uint8_t  g_btn2_evt = 0;
 static volatile bool     g_btn2_down = false;   // 模式按鈕目前（去抖動後）是否按著
 static volatile uint16_t g_btn2_held_ms = 0, g_btn2_glitches = 0, g_btn2_max_gap_ms = 0;   // 診斷用
 
+#if PROJECT_SWITCH
+static void btn2_tick(void *) {
+    static bool     down = false, long_fired = false, combo = false, switch_fired = false;
+    static uint16_t low_ms = 0, gap_ms = 0, held_ms = 0, glitches = 0, max_gap = 0, boot_ms = 0;
+    const bool low = digitalRead(BTN2_PIN) == LOW;
+    if (!down) {
+        low_ms = low ? low_ms + BTN2_TICK_MS : 0;
+        if (low_ms >= BTN2_DOWN_MS) {
+            down = true; long_fired = false; combo = false; switch_fired = false; g_btn2_down = true;
+            held_ms = low_ms; gap_ms = 0; glitches = 0; max_gap = 0; boot_ms = 0;
+        }
+        return;
+    }
+    held_ms += BTN2_TICK_MS;
+    if (digitalRead(BTN_PIN) == LOW && boot_ms < 60000) boot_ms += BTN2_TICK_MS;   // BOOT 同時按著的時間
+    if (low) {
+        if (gap_ms) { glitches++; if (gap_ms > max_gap) max_gap = gap_ms; }
+        gap_ms = 0;
+    } else {
+        gap_ms += BTN2_TICK_MS;
+        if (gap_ms >= BTN2_UP_MS) {                       // 真的放開了
+            if (combo) {                                      // 一起按、沒按滿 5 秒就放開 = 回到原點
+                if (!switch_fired) {
+                    g_btn2_held_ms = held_ms - gap_ms; g_btn2_glitches = glitches; g_btn2_max_gap_ms = max_gap;
+                    g_btn2_evt = BTN2_EVT_COMBO;
+                }
+            } else if (!long_fired && boot_ms < BTN2_COMBO_MS) {     // 有同時按 BOOT 就不算短按
+                g_btn2_held_ms = held_ms - gap_ms; g_btn2_glitches = glitches; g_btn2_max_gap_ms = max_gap;
+                g_btn2_evt = BTN2_EVT_SHORT;
+            }
+            down = false; low_ms = 0; g_btn2_down = false;
+            return;
+        }
+    }
+    if (!long_fired && held_ms >= BTN2_LONG_MS) {
+        long_fired = true;
+        if (boot_ms >= BTN2_COMBO_MS) {
+            combo = true;          // 一起按：先不動作，放開時才「回到原點」；按滿 5 秒則改成切換程式
+        } else {
+            g_btn2_held_ms = held_ms; g_btn2_glitches = glitches; g_btn2_max_gap_ms = max_gap;
+            g_btn2_evt = BTN2_EVT_LONG;
+        }
+    }
+    // 兩顆一起按滿 5 秒（BOOT 現在也還按著）→ 切換到ESP32電子姬
+    if (combo && !switch_fired && held_ms >= DUAL_APP_HOLD_MS &&
+        boot_ms >= DUAL_APP_HOLD_MS - 500 && digitalRead(BTN_PIN) == LOW) {
+        switch_fired = true;
+        g_btn2_held_ms = held_ms; g_btn2_glitches = glitches; g_btn2_max_gap_ms = max_gap;
+        g_btn2_evt = BTN2_EVT_SWITCH;
+    }
+}
+#else
 static void btn2_tick(void *) {
     static bool     down = false, long_fired = false;
     static uint16_t low_ms = 0, gap_ms = 0, held_ms = 0, glitches = 0, max_gap = 0, boot_ms = 0;
@@ -1064,6 +1132,7 @@ static void btn2_tick(void *) {
         g_btn2_evt = (boot_ms >= BTN2_COMBO_MS) ? BTN2_EVT_COMBO : BTN2_EVT_LONG;
     }
 }
+#endif
 
 static void btn2_start() {
     esp_timer_create_args_t args = {};
@@ -1124,7 +1193,40 @@ static void lock_zero_angle() {
     }
 }
 
+#if PROJECT_SWITCH
+// 切換到ESP32電子姬：另一區真的是ESP32電子姬才切換並重開機；不是就顯示「沒有電子姬」
+#define NOTIF_NO_PET 6
+static void switch_to_pet() {
+    Serial.println("[切換] 要切換到ESP32電子姬，檢查另一個程式區…");
+    const char *err = dual_app_prepare_switch(DUAL_PET);
+    if (err) {
+        Serial.printf("[切換] 不切換：%s\n", err);
+        g_notif_idx   = NOTIF_NO_PET;
+        g_notif_until = millis() + MODE_NOTIF_MS;
+        return;
+    }
+    Serial.println("[切換] 下次從ESP32電子姬開機，重新開機");
+    Serial.flush();
+    usb_clean_restart();               // 不會返回（完全重置，等同按 RESET）
+}
+#endif
 
+#if PROJECT_SWITCH
+// 處理模式按鈕計時器送來的結果（短按 / 長按 / 與 BOOT 一起長按 / 一起按滿 5 秒）
+static void handle_btn2_evt() {
+    const uint8_t evt = g_btn2_evt;
+    if (!evt) return;
+    g_btn2_evt = 0;
+    Serial.printf("[按鈕] %s：按住 %u ms，期間訊號抖動 %u 次，最長一次中斷 %u ms\n",
+                  evt == BTN2_EVT_SHORT ? "短按" : evt == BTN2_EVT_LONG ? "長按" :
+                  evt == BTN2_EVT_SWITCH ? "與 BOOT 一起按滿 5 秒" : "與 BOOT 一起長按",
+                  (unsigned)g_btn2_held_ms, (unsigned)g_btn2_glitches, (unsigned)g_btn2_max_gap_ms);
+    if (evt == BTN2_EVT_SHORT)       next_play_mode();
+    else if (evt == BTN2_EVT_LONG)   toggle_auto_rotate();
+    else if (evt == BTN2_EVT_SWITCH) switch_to_pet();
+    else                             lock_zero_angle();
+}
+#else
 // 處理模式按鈕計時器送來的結果（短按 / 長按 / 與 BOOT 一起長按）
 static void handle_btn2_evt() {
     const uint8_t evt = g_btn2_evt;
@@ -1137,6 +1239,7 @@ static void handle_btn2_evt() {
                   evt == BTN2_EVT_SHORT ? "短按" : evt == BTN2_EVT_LONG ? "長按" : "與 BOOT 一起長按",
                   (unsigned)g_btn2_held_ms, (unsigned)g_btn2_glitches, (unsigned)g_btn2_max_gap_ms);
 }
+#endif
 
 // 開機時讀回自動旋轉設定
 static void load_auto_rotate() {
@@ -1186,6 +1289,9 @@ static BtnAction poll_buttons() {
         if (c == '.') g_list_tap = 1;                    // '.'：選正中間那一行（同點一下選單）
         if (c == 'n') return BTN_NEXT;   // 序列埠指令 'n'：下一個檔案（測試用）
         if (c == 'u') return BTN_USB;    // 序列埠指令 'u'：USB 隨身碟模式（同長按 BOOT）
+#if PROJECT_SWITCH
+        if (c == 'p') switch_to_pet();   // 序列埠指令 'p'：切換到ESP32電子姬（同兩鍵按住 5 秒）
+#endif
     }
     if (list_poll()) return BTN_NEXT;    // 在播放清單選了檔案
     // 模式按鈕（GPIO6）：實際偵測在 btn2_tick()（每 5ms 一次），這裡只取結果
@@ -1198,7 +1304,13 @@ static BtnAction poll_buttons() {
         while (digitalRead(BTN_PIN) == LOW) {
             delay(10);
             if (g_btn2_down) combo = true;
+#if PROJECT_SWITCH
+            if (combo) {                 // 組合鍵已觸發（含按滿 5 秒切換專案），不必等放開
+                if (g_btn2_evt == BTN2_EVT_COMBO || g_btn2_evt == BTN2_EVT_SWITCH) break;
+            }
+#else
             if (combo) { if (g_btn2_evt == BTN2_EVT_COMBO) break; }   // 組合鍵已觸發，不必等放開
+#endif
             else if (millis() - t_hold >= 3000) break;
         }
         if (combo) {
@@ -1949,19 +2061,42 @@ static int state_restore() {
 //   操作：上下滑讓要選的那一行停在正中間的底色條，點畫面任何地方 = 選它
 //         短按 BOOT = 回上一層（第一層就關閉）；再長按中間 = 關閉；10 秒沒動作自動關閉
 // =============================================================================
+#if PROJECT_SWITCH
+// 本機版多一項「切換專案 ›」：第二層是播放器與ESP32電子姬
+enum MenuPage { PG_MAIN = 0, PG_FILES, PG_MODE, PG_ROTATE, PG_APP };
+enum { MR_CLOSE = 0, MR_FILES, MR_MODE, MR_ROTATE, MR_APP, MR_N };   // 第一層的各行
+#else
 enum MenuPage { PG_MAIN = 0, PG_FILES, PG_MODE, PG_ROTATE };
 enum { MR_CLOSE = 0, MR_FILES, MR_MODE, MR_ROTATE, MR_N };           // 第一層的各行
+#endif
 static int      g_menu_page   = PG_MAIN;
 static int      g_list_scroll = 0;        // 捲動位置（像素）：第 i 行在畫面中心時 = i × LIST_ROW_H
 static uint32_t g_list_until  = 0;
 static bool     g_list_dirty  = true;
 static int      g_list_drawn_idx = -1;    // 畫的時候正在播哪一個（換檔了要重畫）
+#if PROJECT_SWITCH
+static int      g_list_drawn_app = -2;    // 畫的時候另一區的檢查結果
+static volatile int g_other_app = -1;     // 另一個程式區放的是什麼（DualAppKind；-1 = 還在檢查）
+
+// 開機後在背景檢查另一區放的是什麼（要讀完整個韌體，約 1 秒，不要卡住播放）
+static void other_app_probe_task(void *) {
+    g_other_app = (int)dual_app_identify(dual_app_other_partition());
+    Serial.printf("[切換] 另一個程式區：%s\n", dual_app_kind_name((DualAppKind)g_other_app));
+    vTaskDelete(nullptr);
+}
+static void other_app_probe_start() {
+    xTaskCreatePinnedToCore(other_app_probe_task, "app_probe", 4096, nullptr, 1, nullptr, 0);
+}
+#endif
 
 static int menu_rows() {
     switch (g_menu_page) {
         case PG_FILES:  return 1 + g_img_count;
         case PG_MODE:   return 1 + 3;
         case PG_ROTATE: return 1 + 3;
+#if PROJECT_SWITCH
+        case PG_APP:    return 1 + 2;
+#endif
         default:        return MR_N;
     }
 }
@@ -1988,12 +2123,23 @@ static int menu_row_text(int i, char *buf, int cap) {
             return snprintf(buf, cap, "%s %s", i - 1 == (int)g_play_mode ? "●" : "○", k_mode_names[i - 1]);
         case PG_ROTATE:
             return snprintf(buf, cap, "%s %s", i - 1 == rotate_state() ? "●" : "○", k_rot[i - 1]);
+#if PROJECT_SWITCH
+        case PG_APP:
+            if (i == 1) return snprintf(buf, cap, "● 播放器（使用中）");
+            return snprintf(buf, cap, "%s", g_other_app == DUAL_PET ? "○ ESP32電子姬" :
+                            g_other_app < 0 ? "ESP32電子姬（檢查中…）" : "ESP32電子姬（沒有安裝）");
+#endif
         default:
             switch (i) {
                 case MR_CLOSE:  return snprintf(buf, cap, "× 關閉選單");
                 case MR_FILES:  return snprintf(buf, cap, "播放清單 ›");
                 case MR_MODE:   return snprintf(buf, cap, "播放模式：%s ›", k_mode_names[g_play_mode]);
+#if PROJECT_SWITCH
+                case MR_ROTATE: return snprintf(buf, cap, "畫面方向：%s ›", g_auto_rotate ? "自動" : "固定");
+                default:        return snprintf(buf, cap, "切換專案 ›");
+#else
                 default:        return snprintf(buf, cap, "畫面方向：%s ›", g_auto_rotate ? "自動" : "固定");
+#endif
             }
     }
 }
@@ -2016,7 +2162,11 @@ static void list_set_open(bool open) {
 // 回上一層（第一層就關閉）
 static void menu_back() {
     if (g_menu_page == PG_MAIN) { list_set_open(false); return; }
+#if PROJECT_SWITCH
+    static const int k_row[] = { MR_FILES, MR_FILES, MR_MODE, MR_ROTATE, MR_APP };
+#else
     static const int k_row[] = { MR_FILES, MR_FILES, MR_MODE, MR_ROTATE };
+#endif
     menu_goto(PG_MAIN, k_row[g_menu_page]);
     g_list_until = millis() + LIST_IDLE_MS;
     Serial.println("[選單] 回到第一層");
@@ -2034,6 +2184,9 @@ static bool menu_select(int i) {
             else if (i == MR_FILES)  menu_goto(PG_FILES, 1 + (g_play_idx >= 0 && g_play_idx < g_img_count ? g_play_idx : 0));
             else if (i == MR_MODE)   menu_goto(PG_MODE, 1 + (int)g_play_mode);
             else if (i == MR_ROTATE) menu_goto(PG_ROTATE, 1 + rotate_state());
+#if PROJECT_SWITCH
+            else                     menu_goto(PG_APP, 2);
+#endif
             return false;
         case PG_FILES:
             list_set_open(false);
@@ -2053,6 +2206,14 @@ static bool menu_select(int i) {
             } else if (i == 3) lock_zero_angle();
             menu_back();
             return false;
+#if PROJECT_SWITCH
+        case PG_APP:
+            if (i == 2 && g_other_app == DUAL_PET) {
+                list_set_open(false);              // 先關選單，切換失敗時才看得到提示
+                switch_to_pet();                   // 成功就重開機，不會回來
+            }
+            return false;
+#endif
     }
     return false;
 }
@@ -2083,6 +2244,9 @@ static bool list_poll() {
         if (i >= 0 && i < menu_rows() && menu_select(i)) return true;
     }
     if (g_list_drawn_idx != g_play_idx) g_list_dirty = true;   // 換檔了：重畫「▶」
+#if PROJECT_SWITCH
+    if (g_list_drawn_app != g_other_app) g_list_dirty = true;  // 另一區檢查完了
+#endif
     if (g_list_open && (int32_t)(now - g_list_until) >= 0) list_set_open(false);
     return false;
 }
@@ -2101,6 +2265,9 @@ static void list_render() {
     const uint32_t ur = micros();
     int nrects = 0;
     g_list_drawn_idx = g_play_idx;
+#if PROJECT_SWITCH
+    g_list_drawn_app = g_other_app;
+#endif
     uint8_t *m = g_list_map;
     for (int y = 0; y < LIST_D; y++) {                 // 深色圓底
         const float dy = y + 0.5f - LIST_R;
@@ -2168,6 +2335,13 @@ static void list_render() {
 static void print_status() {
     Serial.printf("[狀態] 韌體版本 %s（識別碼 %s，程式區 %s）\n",
                   fw_running_stamp_text(), fw_running_id(), fw_running_slot());
+#if PROJECT_SWITCH
+    {
+        const esp_partition_t *other = dual_app_other_partition();
+        Serial.printf("[狀態] 另一個程式區 %s：%s（兩鍵按住 5 秒或序列埠 'p' 切換）\n",
+                      other ? other->label : "?", dual_app_kind_name(dual_app_identify(other)));
+    }
+#endif
     Serial.printf("[狀態] 儲存：%s  檔案 %d 個  模式：%s  內部 SRAM 最大區塊 %u KB\n",
                   storage_name(), g_img_count, k_mode_names[g_play_mode],
                   (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024));
@@ -2343,6 +2517,9 @@ void setup() {
     load_auto_rotate();
     btn2_start();
     volume_touch_start();
+#if PROJECT_SWITCH
+    other_app_probe_start();      // 背景檢查另一個程式區（選單的「切換專案」要用）
+#endif
 }
 
 // =============================================================================
@@ -2361,6 +2538,9 @@ static void check_usb_toggle() {
         if (c == 'e') uev_print();
         if (c == 'r') usb_clean_restart();
         if (c == 'R') esp_restart();
+#if PROJECT_SWITCH
+        if (c == 'p' && !usb_msc_active()) switch_to_pet();
+#endif
         by_serial = (c == 'u');          // 序列埠指令 'u'：切換 USB 模式
     }
     if (!by_serial) {
@@ -2368,10 +2548,25 @@ static void check_usb_toggle() {
 
         // 長按計時
         uint32_t t = millis();
+#if PROJECT_SWITCH
+        bool combo = false;              // 模式按鈕也按著 = 兩鍵一起按，不進隨身碟模式
+        while (digitalRead(BTN_PIN) == LOW) {
+            delay(10);
+            if (g_btn2_down) combo = true;
+            if (g_btn2_evt == BTN2_EVT_SWITCH) break;
+            if (!combo && millis() - t >= 3000) break;
+        }
+        if (combo) {
+            if (g_btn2_evt == BTN2_EVT_SWITCH && !usb_msc_active()) { g_btn2_evt = 0; switch_to_pet(); }
+            btn_wait_release();
+            return;
+        }
+#else
         while (digitalRead(BTN_PIN) == LOW) {
             delay(10);
             if (millis() - t >= 3000) break;
         }
+#endif
         uint32_t held_ms = millis() - t;
 
         if (held_ms < 3000) return;  // 短按：不理會（由 gif 跳幀處理）
